@@ -1,0 +1,15 @@
+[Unit]
+Description=Voice Preview Edition desk control
+After=pipewire.service pipewire-pulse.service
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=%h/.Xauthority
+EnvironmentFile=-%h/.config/speech-to-grok/env
+ExecStart=%h/.cargo/bin/speech-to-grok run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

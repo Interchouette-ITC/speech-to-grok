@@ -1,0 +1,29 @@
+[package]
+name = "speech-to-grok"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Desk control for a Voice Preview Edition over the local native API"
+publish = false
+
+[[bin]]
+name = "speech-to-grok"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+esphome-native-api.workspace = true
+mdns-sd.workspace = true
+noise-protocol.workspace = true
+noise-rust-crypto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

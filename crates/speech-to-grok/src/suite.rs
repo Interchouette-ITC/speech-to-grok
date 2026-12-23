@@ -1,0 +1,316 @@
+//! Session tests against an in-process native API device.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use esphome_native_api::parser::ProtoMessage;
+use esphome_native_api::proto::{
+    EventResponse, NumberStateResponse, SensorStateResponse, VoiceAssistantAudio,
+    VoiceAssistantEvent, VoiceAssistantRequest,
+};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+
+use crate::actions::Effect;
+use crate::config::Config;
+use crate::connection::ApiConnection;
+use crate::error::Error;
+use crate::messages::ping_request;
+use crate::mock::{MockDevice, MockOptions, Seen};
+use crate::session::{Note, SessionOptions, run_session};
+
+const PSK: [u8; 32] = [0x11; 32];
+
+struct Running {
+    mock: MockDevice,
+    stop: watch::Sender<bool>,
+    notes: mpsc::Receiver<Note>,
+    task: JoinHandle<Result<(), Error>>,
+}
+
+fn pairs(addr: SocketAddr, psk: Option<&[u8]>) -> Vec<(String, String)> {
+    let mut values = vec![
+        ("STG_HOST".to_owned(), "127.0.0.1".to_owned()),
+        ("STG_PORT".to_owned(), addr.port().to_string()),
+        ("STG_SINGLE_PRESS_ACTION".to_owned(), "ignore".to_owned()),
+        ("STG_DOUBLE_PRESS_ACTION".to_owned(), "ignore".to_owned()),
+        ("STG_TRIPLE_PRESS_ACTION".to_owned(), "ignore".to_owned()),
+        ("STG_LONG_PRESS_ACTION".to_owned(), "ignore".to_owned()),
+        ("STG_DEBOUNCE_MS".to_owned(), "300".to_owned()),
+    ];
+    if let Some(raw) = psk {
+        values.push(("STG_NOISE_KEY".to_owned(), STANDARD.encode(raw)));
+    }
+    values
+}
+
+fn set_pair(values: &mut [(String, String)], key: &str, value: &str) {
+    if let Some(slot) = values.iter_mut().find(|(name, _)| name == key) {
+        slot.1 = value.to_owned();
+    }
+}
+
+fn start(mock: MockDevice, config: Config, audio: bool) -> Running {
+    let (notes_tx, notes) = mpsc::channel(32);
+    let (stop, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        run_session(
+            &config,
+            SessionOptions {
+                dry_run: true,
+                audio,
+            },
+            stop_rx,
+            Some(notes_tx),
+        )
+        .await
+    });
+    Running {
+        mock,
+        stop,
+        notes,
+        task,
+    }
+}
+
+async fn open(encrypted: bool, drop_after_hello: bool, audio: bool) -> Running {
+    let mock = MockDevice::bind(MockOptions {
+        encrypted,
+        psk: PSK.to_vec(),
+        drop_after_hello,
+    })
+    .await
+    .expect("mock");
+    let config = Config::from_pairs(pairs(mock.addr(), encrypted.then_some(PSK.as_slice())))
+        .expect("config");
+    start(mock, config, audio)
+}
+
+async fn wait_ready(running: &mut Running) -> String {
+    match next_note(running).await {
+        Note::Ready(name) => name,
+        other => panic!("expected ready, got {other:?}"),
+    }
+}
+
+async fn next_note(running: &mut Running) -> Note {
+    timeout(Duration::from_secs(5), running.notes.recv())
+        .await
+        .expect("note timeout")
+        .expect("notes closed")
+}
+
+async fn wait_for(mock: &MockDevice, pred: impl Fn(&[Seen]) -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let seen = mock.seen();
+        if pred(&seen) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() <= deadline,
+            "seen timeout: {seen:?}"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn finish(running: Running) {
+    let _ = running.stop.send(true);
+    let joined = timeout(Duration::from_secs(2), running.task)
+        .await
+        .expect("session hung")
+        .expect("join");
+    joined.expect("session");
+}
+
+fn event_code(event: VoiceAssistantEvent) -> i32 {
+    event as i32
+}
+
+fn voice_start(start: bool) -> ProtoMessage {
+    ProtoMessage::VoiceAssistantRequest(VoiceAssistantRequest {
+        start,
+        conversation_id: String::new(),
+        flags: 0,
+        audio_settings: None,
+        wake_word_phrase: String::new(),
+    })
+}
+
+fn voice_audio(data: Vec<u8>, end: bool) -> ProtoMessage {
+    ProtoMessage::VoiceAssistantAudio(VoiceAssistantAudio {
+        data,
+        end,
+        data2: Vec::new(),
+    })
+}
+
+fn button(event_type: &str) -> ProtoMessage {
+    ProtoMessage::EventResponse(EventResponse {
+        key: 1,
+        event_type: event_type.to_owned(),
+        device_id: 0,
+    })
+}
+
+#[tokio::test]
+async fn plaintext_reconnects_and_answers_ping() {
+    let mut running = open(false, true, false).await;
+    let name = wait_ready(&mut running).await;
+    assert_eq!(name, "ha-voice-pe");
+    wait_for(&running.mock, |items| items.contains(&Seen::SubscribeVoice)).await;
+    let seen = running.mock.seen();
+    assert!(
+        seen.iter()
+            .filter(|item| matches!(item, Seen::Hello))
+            .count()
+            >= 2
+    );
+    assert!(seen.contains(&Seen::DeviceInfo));
+    assert!(seen.contains(&Seen::List));
+    assert!(seen.contains(&Seen::SubscribeVoice));
+    running.mock.inject(ping_request()).await;
+    wait_for(&running.mock, |items| items.contains(&Seen::PingResponse)).await;
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn button_is_debounced_and_voice_pipeline_closes() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    running.mock.inject(button("double_press")).await;
+    assert_eq!(next_note(&mut running).await, Note::Effect(Effect::None));
+    running.mock.inject(button("double_press")).await;
+    sleep(Duration::from_millis(40)).await;
+    assert!(running.notes.try_recv().is_err());
+    sleep(Duration::from_millis(320)).await;
+    running.mock.inject(button("double_press")).await;
+    assert_eq!(next_note(&mut running).await, Note::Effect(Effect::None));
+    running.mock.inject(voice_start(true)).await;
+    let run_end = event_code(VoiceAssistantEvent::VoiceAssistantRunEnd);
+    let stt_start = event_code(VoiceAssistantEvent::VoiceAssistantSttStart);
+    wait_for(&running.mock, |items| {
+        items.contains(&Seen::VoiceResponse { error: false })
+            && items.contains(&Seen::VoiceEvent(run_end))
+    })
+    .await;
+    assert!(!running.mock.seen().contains(&Seen::VoiceEvent(stt_start)));
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn audio_mode_forwards_pcm_and_closes() {
+    let mut running = open(false, false, true).await;
+    let _ = wait_ready(&mut running).await;
+    running.mock.inject(voice_start(true)).await;
+    running
+        .mock
+        .inject(voice_audio(vec![9, 8, 7, 6], false))
+        .await;
+    assert_eq!(next_note(&mut running).await, Note::Pcm(4));
+    running.mock.inject(voice_start(false)).await;
+    let stt_end = event_code(VoiceAssistantEvent::VoiceAssistantSttEnd);
+    let run_end = event_code(VoiceAssistantEvent::VoiceAssistantRunEnd);
+    let stt_start = event_code(VoiceAssistantEvent::VoiceAssistantSttStart);
+    wait_for(&running.mock, |items| {
+        items.contains(&Seen::VoiceEvent(stt_end)) && items.contains(&Seen::VoiceEvent(run_end))
+    })
+    .await;
+    assert!(running.mock.seen().contains(&Seen::VoiceEvent(stt_start)));
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn noise_session_reports_the_device_name() {
+    let mut running = open(true, false, false).await;
+    let name = wait_ready(&mut running).await;
+    assert_eq!(name, "ha-voice-pe");
+    wait_for(&running.mock, |items| items.contains(&Seen::SubscribeVoice)).await;
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn noise_rejects_the_wrong_key() {
+    let mock = MockDevice::bind(MockOptions {
+        encrypted: true,
+        psk: PSK.to_vec(),
+        drop_after_hello: false,
+    })
+    .await
+    .expect("mock");
+    let err = match timeout(
+        Duration::from_secs(3),
+        ApiConnection::connect(mock.addr(), Some(&[0x22; 32])),
+    )
+    .await
+    {
+        Ok(Err(err)) => err,
+        Ok(Ok(_)) => panic!("wrong key was accepted"),
+        Err(elapsed) => panic!("connect hung: {elapsed}"),
+    };
+    assert!(
+        matches!(
+            err,
+            Error::Handshake(_) | Error::Disconnected | Error::Timeout(_)
+        ),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn dial_is_logged_and_call_toggle_enables_audio() {
+    let mock = MockDevice::bind(MockOptions {
+        encrypted: false,
+        psk: PSK.to_vec(),
+        drop_after_hello: false,
+    })
+    .await
+    .expect("mock");
+    let mut values = pairs(mock.addr(), None);
+    set_pair(&mut values, "STG_LONG_PRESS_ACTION", "call");
+    let config = Config::from_pairs(values).expect("config");
+    let mut running = start(mock, config, false);
+    let _ = wait_ready(&mut running).await;
+    running
+        .mock
+        .inject(ProtoMessage::SensorStateResponse(SensorStateResponse {
+            key: 7,
+            state: 1.0,
+            missing_state: false,
+            device_id: 0,
+        }))
+        .await;
+    running
+        .mock
+        .inject(ProtoMessage::NumberStateResponse(NumberStateResponse {
+            key: 4,
+            state: 2.5,
+            missing_state: false,
+            device_id: 0,
+        }))
+        .await;
+    assert_eq!(
+        next_note(&mut running).await,
+        Note::Dial { key: 4, state: 2.5 }
+    );
+    running.mock.inject(button("long_press")).await;
+    assert_eq!(
+        next_note(&mut running).await,
+        Note::Effect(Effect::ToggleCall)
+    );
+    running.mock.inject(voice_start(true)).await;
+    running.mock.inject(voice_audio(vec![1, 2], false)).await;
+    assert_eq!(next_note(&mut running).await, Note::Pcm(2));
+    assert!(
+        running
+            .mock
+            .seen()
+            .iter()
+            .all(|item| !matches!(item, Seen::Media { .. }))
+    );
+    finish(running).await;
+}
