@@ -373,6 +373,7 @@ mod tests {
     use tokio::process::Command;
 
     #[tokio::test]
+    #[ignore = "needs ffmpeg on the host; run with --include-ignored"]
     async fn ffmpeg_encodes_silence_to_mp3() {
         let pcm = vec![0_u8; 32_000];
         let mp3 = encode_pcm_mp3(&pcm).await.expect("ffmpeg");
@@ -394,6 +395,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "needs PipeWire (pactl) on the host; run with --include-ignored"]
     async fn bridge_unloads_its_modules() {
         let config = Config::from_pairs([
             ("STG_AUDIO_BIND", "127.0.0.1"),
