@@ -64,6 +64,9 @@ pub struct PressFilter {
     latched: bool,
     /// Last button or dial event while latched, for the idle timeout.
     latch_activity: Option<Instant>,
+    /// End of a single short tap outside long mode that becomes a like when no
+    /// second press starts within the double click window.
+    like_pending: Option<Instant>,
 }
 
 impl PressFilter {
@@ -83,6 +86,7 @@ impl PressFilter {
             last_short_end: None,
             latched: false,
             latch_activity: None,
+            like_pending: None,
         }
     }
 
@@ -97,6 +101,10 @@ impl PressFilter {
                 .last_short_end
                 .is_some_and(|end| now.saturating_duration_since(end) <= self.double_tap);
             self.last_short_end = None;
+            if self.candidate {
+                // The second press of a double click, short or held, cancels the like.
+                self.like_pending = None;
+            }
         }
     }
 
@@ -120,6 +128,7 @@ impl PressFilter {
                     }
                 } else {
                     self.last_short_end = Some(now);
+                    self.like_pending = if self.latched { None } else { Some(now) };
                     PressOutcome::keys(0)
                 }
             }
@@ -172,7 +181,31 @@ impl PressFilter {
             Phase::Pending { since } => Some(since + self.min_press),
             Phase::Idle | Phase::Held | Phase::HeldLatched => None,
         };
-        [press, self.idle_deadline()].into_iter().flatten().min()
+        [press, self.idle_deadline(), self.like_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// When a pending single short tap can be decided to be a like: just after
+    /// the double click window, which is inclusive.
+    fn like_deadline(&self) -> Option<Instant> {
+        self.like_pending
+            .map(|at| at + self.double_tap + Duration::from_millis(1))
+    }
+
+    /// Check a pending single short tap. Returns true when it was a single short
+    /// tap outside long mode and no second press started within the double click
+    /// window, so the like must be sent.
+    pub fn on_like_timeout(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.like_deadline() else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        self.like_pending = None;
+        !self.latched
     }
 
     /// When the latch idle timeout expires, if the latch is on and the button
@@ -222,8 +255,18 @@ impl PressFilter {
         self.last_short_end = None;
         self.latched = false;
         self.latch_activity = None;
+        self.like_pending = None;
         close
     }
+}
+
+/// One output sent to the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyStroke {
+    /// Key chord for `xdotool key`, such as `ctrl+d` or `Return`.
+    Chord(String),
+    /// Text typed with `xdotool type`, which supports Unicode such as 👍.
+    Text(String),
 }
 
 /// Spaces keystrokes so two consecutive ones are at least `gap` apart.
@@ -232,7 +275,7 @@ pub struct KeySpacer {
     gap: Duration,
     last: Option<Instant>,
     /// Queued chords, each with the minimum gap to keep after the previous one.
-    queue: VecDeque<(String, Duration)>,
+    queue: VecDeque<(KeyStroke, Duration)>,
 }
 
 impl KeySpacer {
@@ -247,14 +290,14 @@ impl KeySpacer {
     }
 
     /// Queue a key chord.
-    pub fn push(&mut self, combo: String) {
+    pub fn push(&mut self, stroke: KeyStroke) {
         let gap = self.gap;
-        self.push_after(combo, gap);
+        self.push_after(stroke, gap);
     }
 
-    /// Queue a key chord that is sent at least `gap` after the previous one.
-    pub fn push_after(&mut self, combo: String, gap: Duration) {
-        self.queue.push_back((combo, gap));
+    /// Queue a keystroke that is sent at least `gap` after the previous one.
+    pub fn push_after(&mut self, stroke: KeyStroke, gap: Duration) {
+        self.queue.push_back((stroke, gap));
     }
 
     /// Gap required before the next queued chord.
@@ -263,13 +306,13 @@ impl KeySpacer {
     }
 
     /// Take the next chord when it may be sent at `now`.
-    pub fn pop_ready(&mut self, now: Instant) -> Option<String> {
+    pub fn pop_ready(&mut self, now: Instant) -> Option<KeyStroke> {
         if self.queue.is_empty() || self.wait(now) > Duration::ZERO {
             return None;
         }
-        let (combo, _) = self.queue.pop_front()?;
+        let (stroke, _) = self.queue.pop_front()?;
         self.last = Some(now);
-        Some(combo)
+        Some(stroke)
     }
 
     /// Time left before the next queued chord may be sent.
@@ -314,6 +357,10 @@ mod tests {
         PressFilter::new(MIN, DOUBLE, IDLE)
     }
 
+    fn chord(value: &str) -> KeyStroke {
+        KeyStroke::Chord(value.to_owned())
+    }
+
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
     }
@@ -350,14 +397,15 @@ mod tests {
     }
 
     #[test]
-    fn short_press_is_dropped() {
+    fn short_press_alone_sends_nothing_at_once() {
         let t0 = Instant::now();
         let mut filter = new_filter();
         filter.on_start(t0);
         assert_eq!(filter.deadline(), Some(t0 + MIN));
         assert_eq!(filter.on_end(t0 + ms(120)), keys(0));
         assert!(!filter.on_timer(t0 + MIN));
-        assert_eq!(filter.deadline(), None);
+        // The like is decided once the double click window has passed.
+        assert_eq!(filter.deadline(), Some(t0 + ms(120) + DOUBLE + ms(1)));
     }
 
     #[test]
@@ -568,20 +616,96 @@ mod tests {
         let t0 = Instant::now();
         let mut filter = new_filter();
         assert_eq!(tap(&mut filter, t0, 0, 100), keys(0));
-        assert_eq!(filter.deadline(), None);
         assert!(!filter.on_idle_timeout(t0 + ms(120_000)));
+        assert!(filter.on_like_timeout(t0 + ms(120_000)));
+        assert_eq!(filter.deadline(), None);
+    }
+
+    #[test]
+    fn single_short_tap_becomes_a_like_after_the_double_click_window() {
+        let t0 = Instant::now();
+        let mut filter = new_filter();
+        assert_eq!(tap(&mut filter, t0, 0, 100), keys(0));
+        assert_eq!(filter.deadline(), Some(t0 + ms(601)));
+        assert!(!filter.on_like_timeout(t0 + ms(600)));
+        assert!(filter.on_like_timeout(t0 + ms(601)));
+        assert!(!filter.on_like_timeout(t0 + ms(700)));
+        assert_eq!(filter.deadline(), None);
+    }
+
+    #[test]
+    fn double_click_cancels_the_like() {
+        let t0 = Instant::now();
+        let mut filter = new_filter();
+        assert_eq!(tap(&mut filter, t0, 0, 100), keys(0));
+        assert_eq!(tap(&mut filter, t0, 600, 680), latch(true));
+        assert!(!filter.on_like_timeout(t0 + ms(5000)));
+    }
+
+    #[test]
+    fn hold_after_short_tap_inside_the_window_cancels_the_like() {
+        let t0 = Instant::now();
+        let mut filter = new_filter();
+        assert_eq!(tap(&mut filter, t0, 0, 100), keys(0));
+        filter.on_start(t0 + ms(300));
+        assert!(filter.on_timer(t0 + ms(600)));
+        assert!(!filter.on_like_timeout(t0 + ms(650)));
+        assert_eq!(filter.on_end(t0 + ms(2000)), keys(1));
+        assert!(!filter.on_like_timeout(t0 + ms(5000)));
+    }
+
+    #[test]
+    fn single_short_tap_while_latched_is_not_a_like() {
+        let t0 = Instant::now();
+        let mut filter = new_filter();
+        latch_on(&mut filter, t0);
+        assert_eq!(tap(&mut filter, t0, 2000, 2100), keys(0));
+        assert!(!filter.on_like_timeout(t0 + ms(5000)));
+    }
+
+    #[test]
+    fn like_then_hold_is_push_to_talk() {
+        let t0 = Instant::now();
+        let mut filter = new_filter();
+        assert_eq!(tap(&mut filter, t0, 0, 100), keys(0));
+        assert!(filter.on_like_timeout(t0 + ms(601)));
+        filter.on_start(t0 + ms(2000));
+        assert!(filter.on_timer(t0 + ms(2300)));
+        assert_eq!(filter.on_end(t0 + ms(3000)), keys(1));
+        assert!(!filter.on_like_timeout(t0 + ms(5000)));
+    }
+
+    #[test]
+    fn two_single_taps_apart_are_two_likes() {
+        let t0 = Instant::now();
+        let mut filter = new_filter();
+        assert_eq!(tap(&mut filter, t0, 0, 100), keys(0));
+        // A press after the window starts its own single tap.
+        filter.on_start(t0 + ms(700));
+        assert_eq!(filter.on_end(t0 + ms(780)), keys(0));
+        assert!(filter.on_like_timeout(t0 + ms(1281)));
+        assert!(!filter.on_like_timeout(t0 + ms(5000)));
+    }
+
+    #[test]
+    fn disconnect_drops_a_pending_like() {
+        let t0 = Instant::now();
+        let mut filter = new_filter();
+        assert_eq!(tap(&mut filter, t0, 0, 100), keys(0));
+        assert!(!filter.on_disconnect());
+        assert!(!filter.on_like_timeout(t0 + ms(5000)));
     }
 
     #[test]
     fn spacer_keeps_the_minimum_gap_and_order() {
         let t0 = Instant::now();
         let mut spacer = KeySpacer::new(MIN_KEY_GAP);
-        spacer.push("ctrl+d".to_owned());
-        spacer.push("Return".to_owned());
-        assert_eq!(spacer.pop_ready(t0).as_deref(), Some("ctrl+d"));
+        spacer.push(chord("ctrl+d"));
+        spacer.push(chord("Return"));
+        assert_eq!(spacer.pop_ready(t0), Some(chord("ctrl+d")));
         assert_eq!(spacer.pop_ready(t0 + ms(100)), None);
         assert_eq!(spacer.wait(t0 + ms(100)), ms(150));
-        assert_eq!(spacer.pop_ready(t0 + ms(250)).as_deref(), Some("Return"));
+        assert_eq!(spacer.pop_ready(t0 + ms(250)), Some(chord("Return")));
         assert!(spacer.is_empty());
     }
 
@@ -589,14 +713,14 @@ mod tests {
     fn spacer_honors_a_longer_gap_for_one_chord() {
         let t0 = Instant::now();
         let mut spacer = KeySpacer::new(MIN_KEY_GAP);
-        spacer.push("ctrl+d".to_owned());
-        spacer.push_after("Return".to_owned(), ms(800));
-        spacer.push("ctrl+d".to_owned());
-        assert_eq!(spacer.pop_ready(t0).as_deref(), Some("ctrl+d"));
+        spacer.push(chord("ctrl+d"));
+        spacer.push_after(chord("Return"), ms(800));
+        spacer.push(chord("ctrl+d"));
+        assert_eq!(spacer.pop_ready(t0), Some(chord("ctrl+d")));
         assert_eq!(spacer.pop_ready(t0 + ms(799)), None);
         assert_eq!(spacer.deadline(), Some(t0 + ms(800)));
-        assert_eq!(spacer.pop_ready(t0 + ms(800)).as_deref(), Some("Return"));
+        assert_eq!(spacer.pop_ready(t0 + ms(800)), Some(chord("Return")));
         assert_eq!(spacer.pop_ready(t0 + ms(1049)), None);
-        assert_eq!(spacer.pop_ready(t0 + ms(1050)).as_deref(), Some("ctrl+d"));
+        assert_eq!(spacer.pop_ready(t0 + ms(1050)), Some(chord("ctrl+d")));
     }
 }

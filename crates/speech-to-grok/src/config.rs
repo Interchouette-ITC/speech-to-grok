@@ -47,6 +47,9 @@ pub struct Config {
     pub latch_idle: Duration,
     /// Delay between the closing hotkey and the send key when the dial ends long mode.
     pub long_mode_send_delay: Duration,
+    /// Text typed, then sent with Return, by a single short tap outside dictation.
+    /// Empty disables the like.
+    pub like_text: String,
     /// Open the audio bridge when the daemon starts.
     pub audio_enabled: bool,
     /// HTTP bind address for the speaker stream.
@@ -86,6 +89,7 @@ impl fmt::Debug for Config {
                 "long_mode_send_delay_ms",
                 &self.long_mode_send_delay.as_millis(),
             )
+            .field("like_text", &self.like_text)
             .field("audio_enabled", &self.audio_enabled)
             .field("audio_bind", &self.audio_bind)
             .field("audio_port", &self.audio_port)
@@ -136,6 +140,7 @@ impl Config {
         let mut double_tap_ms = 500_u64;
         let mut latch_idle_ms = 60_000_u64;
         let mut long_mode_send_delay_ms = 800_u64;
+        let mut like_text = "👍 ok".to_owned();
         let mut audio_enabled = false;
         let mut audio_bind = "0.0.0.0".to_owned();
         let mut audio_port = 8095_u16;
@@ -147,7 +152,7 @@ impl Config {
         for (key, value) in pairs {
             let key = key.as_ref();
             let value = value.as_ref().trim();
-            if value.is_empty() && key != "STG_AUDIO_ADVERTISE_HOST" {
+            if value.is_empty() && key != "STG_AUDIO_ADVERTISE_HOST" && key != "STG_LIKE_TEXT" {
                 continue;
             }
             match key {
@@ -172,6 +177,7 @@ impl Config {
                 "STG_LONG_MODE_SEND_DELAY_MS" => {
                     long_mode_send_delay_ms = parse_u64(value, "STG_LONG_MODE_SEND_DELAY_MS")?;
                 }
+                "STG_LIKE_TEXT" => value.clone_into(&mut like_text),
                 "STG_MIN_PRESS_MS" => min_press_ms = parse_u64(value, "STG_MIN_PRESS_MS")?,
                 "STG_AUDIO_ENABLED" => audio_enabled = parse_bool(value, "STG_AUDIO_ENABLED")?,
                 "STG_AUDIO_BIND" => value.clone_into(&mut audio_bind),
@@ -210,6 +216,7 @@ impl Config {
             double_tap: Duration::from_millis(double_tap_ms),
             latch_idle: Duration::from_millis(latch_idle_ms),
             long_mode_send_delay: Duration::from_millis(long_mode_send_delay_ms),
+            like_text,
             audio_enabled,
             audio_bind,
             audio_port,
@@ -357,6 +364,15 @@ mod tests {
         assert_eq!(config.double_tap, Duration::from_millis(500));
         assert_eq!(config.latch_idle, Duration::from_secs(60));
         assert_eq!(config.long_mode_send_delay, Duration::from_millis(800));
+        assert_eq!(config.like_text, "👍 ok");
+    }
+
+    #[test]
+    fn like_text_is_configurable_and_can_be_disabled() {
+        let config = Config::from_pairs([("STG_LIKE_TEXT", "yes")]).expect("like text");
+        assert_eq!(config.like_text, "yes");
+        let config = Config::from_pairs([("STG_LIKE_TEXT", "")]).expect("empty like text");
+        assert_eq!(config.like_text, "");
     }
 
     #[test]

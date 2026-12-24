@@ -125,6 +125,19 @@ pub fn key_args(window: u64, combo: &str) -> Vec<String> {
     ]
 }
 
+/// Arguments for `xdotool type`, which types text including Unicode.
+#[must_use]
+pub fn type_args(window: u64, text: &str) -> Vec<String> {
+    vec![
+        "type".to_owned(),
+        "--window".to_owned(),
+        window.to_string(),
+        "--clearmodifiers".to_owned(),
+        "--".to_owned(),
+        text.to_owned(),
+    ]
+}
+
 /// Arguments for `wpctl set-volume`.
 #[must_use]
 pub fn volume_args(step: &str) -> Vec<String> {
@@ -158,6 +171,31 @@ pub async fn trigger(
     run_program("xdotool", &activate_args(window.id)).await?;
     run_program("xdotool", &key_args(window.id, combo)).await?;
     Ok(format!("sent {combo} to {summary}"))
+}
+
+/// Focus `title`/`class` and type `text` into it.
+///
+/// # Errors
+///
+/// Returns [`Error::WindowNotFound`] when no window matches, and [`Error::Io`]
+/// when `xdotool` or `xprop` cannot be run.
+pub async fn type_text(
+    title: &str,
+    class: &str,
+    text: &str,
+    dry_run: bool,
+) -> Result<String, Error> {
+    let window = find_window(title, class).await?;
+    let summary = format!(
+        "window {} title \"{}\" class \"{}\" role \"{}\"",
+        window.id, window.title, window.class, window.role
+    );
+    if dry_run {
+        return Ok(format!("dry-run {summary} would type {text}"));
+    }
+    run_program("xdotool", &activate_args(window.id)).await?;
+    run_program("xdotool", &type_args(window.id, text)).await?;
+    Ok(format!("typed {text} into {summary}"))
 }
 
 /// Change the default sink volume unless `dry_run` is set.
@@ -304,6 +342,10 @@ _NET_WM_NAME(UTF8_STRING) = "Grok Bot"
             vec!["key", "--window", "99", "--clearmodifiers", "ctrl+d"]
         );
         assert_eq!(activate_args(99), vec!["windowactivate", "--sync", "99"]);
+        assert_eq!(
+            type_args(99, "👍 ok"),
+            vec!["type", "--window", "99", "--clearmodifiers", "--", "👍 ok"]
+        );
         assert_eq!(
             volume_args("5%+"),
             vec!["set-volume", "@DEFAULT_AUDIO_SINK@", "5%+"]

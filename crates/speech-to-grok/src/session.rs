@@ -19,7 +19,7 @@ use crate::entities::{self, Catalog};
 use crate::error::Error;
 use crate::hotkey;
 use crate::messages::{self, ping_request};
-use crate::press::{KeySpacer, MIN_KEY_GAP, PressFilter};
+use crate::press::{KeySpacer, KeyStroke, MIN_KEY_GAP, PressFilter};
 use crate::voice::{VoiceMachine, VoiceStep};
 
 const PING_EVERY: Duration = Duration::from_secs(15);
@@ -230,6 +230,15 @@ async fn event_loop(
             }
             continue;
         }
+        // A due like is queued before any later event is handled, so it keeps its order.
+        if desk.press.on_like_timeout(Instant::now()) {
+            if desk.config.like_text.is_empty() {
+                tracing::info!("single short tap, like disabled");
+            } else {
+                tracing::info!("single short tap, sending like");
+                queue_like(desk);
+            }
+        }
         let outcome: Result<Option<LoopControl>, Error> = match wake {
             // Handled above.
             Wake::Stop(_) => Ok(None),
@@ -277,20 +286,43 @@ async fn sleep_until(deadline: Option<Instant>) {
 }
 
 fn queue_hotkey(desk: &mut Desk<'_>) {
-    desk.keys.push(desk.config.key_combo.clone());
+    desk.keys
+        .push(KeyStroke::Chord(desk.config.key_combo.clone()));
 }
 
-/// Send one keystroke to the window.
-async fn send_key(desk: &mut Desk<'_>, combo: &str) -> Result<(), Error> {
-    notify(desk.notes, Note::Effect(Effect::Key(combo.to_owned())));
-    match hotkey::trigger(
-        &desk.config.window_name,
-        &desk.config.window_class,
-        combo,
-        desk.dry_run,
-    )
-    .await
-    {
+/// Queue the like text, then Return to send it.
+fn queue_like(desk: &mut Desk<'_>) {
+    desk.keys
+        .push(KeyStroke::Text(desk.config.like_text.clone()));
+    desk.keys.push(KeyStroke::Chord("Return".to_owned()));
+}
+
+/// Send one keystroke or typed text to the window.
+async fn send_key(desk: &mut Desk<'_>, stroke: &KeyStroke) -> Result<(), Error> {
+    let (text, result) = match stroke {
+        KeyStroke::Chord(combo) => (
+            combo,
+            hotkey::trigger(
+                &desk.config.window_name,
+                &desk.config.window_class,
+                combo,
+                desk.dry_run,
+            )
+            .await,
+        ),
+        KeyStroke::Text(text) => (
+            text,
+            hotkey::type_text(
+                &desk.config.window_name,
+                &desk.config.window_class,
+                text,
+                desk.dry_run,
+            )
+            .await,
+        ),
+    };
+    notify(desk.notes, Note::Effect(Effect::Key(text.clone())));
+    match result {
         Ok(summary) => tracing::info!("{summary}"),
         Err(error) => tracing::warn!(%error, "window action failed"),
     }
@@ -299,8 +331,8 @@ async fn send_key(desk: &mut Desk<'_>, combo: &str) -> Result<(), Error> {
 
 /// Send queued keystrokes whose minimum gap has elapsed.
 async fn flush_keys(desk: &mut Desk<'_>) -> Result<(), Error> {
-    while let Some(combo) = desk.keys.pop_ready(Instant::now()) {
-        send_key(desk, &combo).await?;
+    while let Some(stroke) = desk.keys.pop_ready(Instant::now()) {
+        send_key(desk, &stroke).await?;
     }
     Ok(())
 }
@@ -316,8 +348,8 @@ async fn close_held_press(desk: &mut Desk<'_>) {
         if !wait.is_zero() {
             sleep(wait).await;
         }
-        if let Some(combo) = desk.keys.pop_ready(Instant::now()) {
-            let _ = send_key(desk, &combo).await;
+        if let Some(stroke) = desk.keys.pop_ready(Instant::now()) {
+            let _ = send_key(desk, &stroke).await;
         }
     }
 }
@@ -410,7 +442,7 @@ async fn on_button(conn: &mut ApiConnection, desk: &mut Desk<'_>, event: &EventR
                 Some(true) => tracing::info!("latch on"),
                 Some(false) if outcome.long_hold_exit => tracing::info!("latch off (long hold)"),
                 Some(false) => tracing::info!("latch off"),
-                None if outcome.keys == 0 => tracing::info!("short press ignored"),
+                None if outcome.keys == 0 => tracing::debug!("short press released"),
                 None => {}
             }
             for _ in 0..outcome.keys {
@@ -427,7 +459,7 @@ async fn on_button(conn: &mut ApiConnection, desk: &mut Desk<'_>, event: &EventR
         let send = actions::effect_for(action, &desk.config.key_combo);
         if let Effect::Key(combo) = send {
             desk.keys
-                .push_after(combo, desk.config.long_mode_send_delay);
+                .push_after(KeyStroke::Chord(combo), desk.config.long_mode_send_delay);
         }
         return;
     }
@@ -502,7 +534,7 @@ async fn perform(
             Ok(())
         }
         Effect::Key(combo) => {
-            desk.keys.push(combo.clone());
+            desk.keys.push(KeyStroke::Chord(combo.clone()));
             Ok(())
         }
         Effect::Volume(step) => {

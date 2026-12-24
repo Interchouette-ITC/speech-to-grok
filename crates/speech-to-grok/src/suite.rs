@@ -346,12 +346,77 @@ async fn no_note_within(running: &mut Running, wait: Duration) {
 }
 
 #[tokio::test]
-async fn short_press_sends_nothing() {
+async fn single_short_press_sends_like_then_return_after_the_double_click_window() {
     let mut running = open(false, false, false).await;
     let _ = wait_ready(&mut running).await;
+    let like = Note::Effect(Effect::Key("👍 ok".to_owned()));
+    let send = Note::Effect(Effect::Key("Return".to_owned()));
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
     running.mock.inject(button("press_start")).await;
     sleep(Duration::from_millis(100)).await;
     running.mock.inject(button("press_end")).await;
+    let released_at = tokio::time::Instant::now();
+    // Nothing during the double click window (500 ms).
+    no_note_within(&mut running, Duration::from_millis(400)).await;
+    assert_eq!(next_note(&mut running).await, like);
+    assert!(released_at.elapsed() >= Duration::from_millis(500));
+    assert_eq!(next_note(&mut running).await, send);
+    no_note_within(&mut running, Duration::from_millis(400)).await;
+    // After a like, a hold is normal push-to-talk.
+    running.mock.inject(button("press_start")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    sleep(Duration::from_millis(400)).await;
+    running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    no_note_within(&mut running, Duration::from_millis(600)).await;
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn custom_like_text_is_typed_and_empty_like_text_disables_it() {
+    let like = Note::Effect(Effect::Key("yes".to_owned()));
+    let send = Note::Effect(Effect::Key("Return".to_owned()));
+    let mut running = open_with(&[("STG_LIKE_TEXT", "yes")]).await;
+    let _ = wait_ready(&mut running).await;
+    tap(&running).await;
+    assert_eq!(next_note(&mut running).await, like);
+    assert_eq!(next_note(&mut running).await, send);
+    finish(running).await;
+
+    let mut running = open_with(&[("STG_LIKE_TEXT", "")]).await;
+    let _ = wait_ready(&mut running).await;
+    tap(&running).await;
+    no_note_within(&mut running, Duration::from_millis(900)).await;
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn single_short_press_in_long_mode_sends_nothing() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    tap(&running).await;
+    sleep(Duration::from_millis(250)).await;
+    tap(&running).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    sleep(Duration::from_millis(300)).await;
+    tap(&running).await;
+    no_note_within(&mut running, Duration::from_millis(900)).await;
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn short_press_then_hold_inside_the_window_is_push_to_talk_without_like() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    tap(&running).await;
+    sleep(Duration::from_millis(150)).await;
+    running.mock.inject(button("press_start")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    sleep(Duration::from_millis(700)).await;
+    running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
     no_note_within(&mut running, Duration::from_millis(600)).await;
     finish(running).await;
 }
@@ -506,14 +571,20 @@ async fn latch_turns_off_after_idle() {
 async fn slow_double_tap_does_not_latch() {
     let mut running = open(false, false, false).await;
     let _ = wait_ready(&mut running).await;
-    // Two short presses 700 ms apart are not a double click.
+    // Two short presses 700 ms apart are not a double click: each is a like.
+    let like = Note::Effect(Effect::Key("👍 ok".to_owned()));
+    let send = Note::Effect(Effect::Key("Return".to_owned()));
     running.mock.inject(button("press_start")).await;
     sleep(Duration::from_millis(150)).await;
     running.mock.inject(button("press_end")).await;
-    sleep(Duration::from_millis(700)).await;
+    assert_eq!(next_note(&mut running).await, like);
+    assert_eq!(next_note(&mut running).await, send);
+    sleep(Duration::from_millis(150)).await;
     running.mock.inject(button("press_start")).await;
     sleep(Duration::from_millis(140)).await;
     running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, like);
+    assert_eq!(next_note(&mut running).await, send);
     no_note_within(&mut running, Duration::from_millis(500)).await;
     finish(running).await;
 }
