@@ -318,12 +318,6 @@ binary_sensor:
             - event.trigger:
                 id: button_press_event
                 event_type: "press_end"
-      # If a factory reset is requested, factory reset on release
-      - if:
-          condition:
-            lambda: return id(factory_reset_requested);
-          then:
-            - button.press: factory_reset_button
     on_multi_click:
       # Simple Click:
       #   - Abort "things" in order
@@ -376,10 +370,6 @@ binary_sensor:
                                                 - not: voice_assistant.is_running
                                             then:
                                               # Desk mode: a single click is handled by press_start/press_end.
-                                              - script.execute:
-                                                  id: play_sound
-                                                  priority: true
-                                                  sound_file: "center_button_press_sound"
       # Double Click
       #  . Exposed as an event entity. To be used in automations inside Home Assistant
       - timing:
@@ -392,10 +382,6 @@ binary_sensor:
               condition:
                 lambda: return !id(init_in_progress) && !id(color_changed) && !id(group_volume_changed) && !id(disable_buttons).state;
               then:
-                - script.execute:
-                    id: play_sound
-                    priority: false
-                    sound_file: "center_button_double_press_sound"
                 # Desk mode: double_press deferred, not exposed.
       # Triple Click
       #  . Exposed as an event entity. To be used in automations inside Home Assistant
@@ -411,10 +397,6 @@ binary_sensor:
               condition:
                 lambda: return !id(init_in_progress) && !id(color_changed) && !id(group_volume_changed) && !id(disable_buttons).state;
               then:
-                - script.execute:
-                    id: play_sound
-                    priority: false
-                    sound_file: "center_button_triple_press_sound"
                 # Desk mode: triple_press deferred, not exposed.
       # Long Press
       #  . Exposed as an event entity. To be used in automations inside Home Assistant
@@ -425,11 +407,6 @@ binary_sensor:
               condition:
                 lambda: return !id(init_in_progress) && !id(color_changed) && !id(group_volume_changed) && !id(disable_buttons).state;
               then:
-                - script.execute:
-                    id: play_sound
-                    priority: false
-                    sound_file: "center_button_long_press_sound"
-                - light.turn_off: voice_assistant_leds
                 # Desk mode: long_press deferred, not exposed.
       # Very important do not remove. Trust me :D
       - timing:
@@ -455,16 +432,8 @@ binary_sensor:
                     brightness: 100%
                     id: voice_assistant_leds
                     effect: "Tick"
-                - script.execute:
-                    id: play_sound
-                    priority: true
-                    sound_file: "easter_egg_tick_sound"
                 - delay: 4s
                 - light.turn_off: voice_assistant_leds
-                - script.execute:
-                    id: play_sound
-                    priority: true
-                    sound_file: "easter_egg_tada_sound"
                 - light.turn_on:
                     brightness: 100%
                     id: voice_assistant_leds
@@ -472,56 +441,6 @@ binary_sensor:
                 - event.trigger:
                     id: button_press_event
                     event_type: "easter_egg_press"
-      # Factory Reset Warning
-      #  . Audible and Visible warning.
-      - timing:
-          - ON for at least 10s
-        then:
-          - if:
-              condition:
-                lambda: return !id(dial_touched);
-              then:
-                - light.turn_on:
-                    brightness: 100%
-                    id: voice_assistant_leds
-                    effect: "Factory Reset Coming Up"
-                - script.execute:
-                    id: play_sound
-                    priority: true
-                    sound_file: "factory_reset_initiated_sound"
-                - wait_until:
-                    binary_sensor.is_off: center_button
-                - if:
-                    condition:
-                      lambda: return !id(factory_reset_requested);
-                    then:
-                      - light.turn_off: voice_assistant_leds
-                      - script.execute:
-                          id: play_sound
-                          priority: true
-                          sound_file: "factory_reset_cancelled_sound"
-      # Factory Reset Confirmed.
-      #  . Audible warning to prompt user to release the button
-      #  . Set factory_reset_requested to true
-      - timing:
-          - ON for at least 22s
-        then:
-          - if:
-              condition:
-                lambda: return !id(dial_touched);
-              then:
-                - script.execute:
-                    id: play_sound
-                    priority: true
-                    sound_file: "factory_reset_confirmed_sound"
-                - light.turn_on:
-                    brightness: 100%
-                    red: 100%
-                    green: 0%
-                    blue: 0%
-                    id: voice_assistant_leds
-                    effect: "none"
-                - lambda: id(factory_reset_requested) = true;
 
   # Hardware mute switch (Side of the device)
   - platform: gpio
