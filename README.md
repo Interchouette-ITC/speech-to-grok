@@ -81,3 +81,7 @@ The unit runs `~/.cargo/bin/speech-to-grok run`, reads `%h/.config/speech-to-gro
 ## Limits
 
 The microphone path is 16 kHz mono PCM and exists only during a voice-assistant session started by the center button. There is no always-on wake word. The speaker path is an HTTP MP3 stream. The program talks to the device over Wi-Fi only.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE).
