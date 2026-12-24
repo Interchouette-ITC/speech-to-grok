@@ -38,6 +38,15 @@ pub struct Config {
     pub long_press: DeskAction,
     /// Quiet gap after a dial turn before another `dial_turn` may send.
     pub dial_debounce: Duration,
+    /// Shortest press that starts dictation. Shorter presses are ignored.
+    pub min_press: Duration,
+    /// Longest gap between a short tap release and the next short tap start
+    /// that still counts as a double tap.
+    pub double_tap: Duration,
+    /// Idle time while latched after which the latch turns off on its own.
+    pub latch_idle: Duration,
+    /// Delay between the closing hotkey and the send key when the dial ends long mode.
+    pub long_mode_send_delay: Duration,
     /// Open the audio bridge when the daemon starts.
     pub audio_enabled: bool,
     /// HTTP bind address for the speaker stream.
@@ -70,6 +79,13 @@ impl fmt::Debug for Config {
             .field("triple_press", &self.triple_press)
             .field("long_press", &self.long_press)
             .field("dial_debounce_ms", &self.dial_debounce.as_millis())
+            .field("min_press_ms", &self.min_press.as_millis())
+            .field("double_tap_ms", &self.double_tap.as_millis())
+            .field("latch_idle_ms", &self.latch_idle.as_millis())
+            .field(
+                "long_mode_send_delay_ms",
+                &self.long_mode_send_delay.as_millis(),
+            )
             .field("audio_enabled", &self.audio_enabled)
             .field("audio_bind", &self.audio_bind)
             .field("audio_port", &self.audio_port)
@@ -116,6 +132,10 @@ impl Config {
         let mut triple_press = DeskAction::Hotkey;
         let mut long_press = DeskAction::Hotkey;
         let mut dial_debounce_ms = 1500_u64;
+        let mut min_press_ms = 300_u64;
+        let mut double_tap_ms = 500_u64;
+        let mut latch_idle_ms = 60_000_u64;
+        let mut long_mode_send_delay_ms = 800_u64;
         let mut audio_enabled = false;
         let mut audio_bind = "0.0.0.0".to_owned();
         let mut audio_port = 8095_u16;
@@ -145,6 +165,14 @@ impl Config {
                 "STG_DIAL_DEBOUNCE_MS" => {
                     dial_debounce_ms = parse_u64(value, "STG_DIAL_DEBOUNCE_MS")?;
                 }
+                "STG_DOUBLE_TAP_MAX_GAP_MS" | "STG_DOUBLE_TAP_MS" => {
+                    double_tap_ms = parse_u64(value, key)?;
+                }
+                "STG_LATCH_IDLE_MS" => latch_idle_ms = parse_u64(value, "STG_LATCH_IDLE_MS")?,
+                "STG_LONG_MODE_SEND_DELAY_MS" => {
+                    long_mode_send_delay_ms = parse_u64(value, "STG_LONG_MODE_SEND_DELAY_MS")?;
+                }
+                "STG_MIN_PRESS_MS" => min_press_ms = parse_u64(value, "STG_MIN_PRESS_MS")?,
                 "STG_AUDIO_ENABLED" => audio_enabled = parse_bool(value, "STG_AUDIO_ENABLED")?,
                 "STG_AUDIO_BIND" => value.clone_into(&mut audio_bind),
                 "STG_AUDIO_PORT" => audio_port = parse_u16(value, "STG_AUDIO_PORT")?,
@@ -178,6 +206,10 @@ impl Config {
             triple_press,
             long_press,
             dial_debounce: Duration::from_millis(dial_debounce_ms),
+            min_press: Duration::from_millis(min_press_ms),
+            double_tap: Duration::from_millis(double_tap_ms),
+            latch_idle: Duration::from_millis(latch_idle_ms),
+            long_mode_send_delay: Duration::from_millis(long_mode_send_delay_ms),
             audio_enabled,
             audio_bind,
             audio_port,
@@ -321,6 +353,16 @@ mod tests {
         assert_eq!(config.key_combo, "ctrl+d");
         assert!(!config.audio_enabled);
         assert_eq!(config.dial_debounce, Duration::from_millis(1500));
+        assert_eq!(config.min_press, Duration::from_millis(300));
+        assert_eq!(config.double_tap, Duration::from_millis(500));
+        assert_eq!(config.latch_idle, Duration::from_secs(60));
+        assert_eq!(config.long_mode_send_delay, Duration::from_millis(800));
+    }
+
+    #[test]
+    fn min_press_is_configurable() {
+        let config = Config::from_pairs([("STG_MIN_PRESS_MS", "450")]).expect("min press");
+        assert_eq!(config.min_press, Duration::from_millis(450));
     }
 
     #[test]

@@ -19,6 +19,7 @@ use crate::entities::{self, Catalog};
 use crate::error::Error;
 use crate::hotkey;
 use crate::messages::{self, ping_request};
+use crate::press::{KeySpacer, MIN_KEY_GAP, PressFilter};
 use crate::voice::{VoiceMachine, VoiceStep};
 
 const PING_EVERY: Duration = Duration::from_secs(15);
@@ -55,6 +56,7 @@ enum Wake {
     Stop(Result<(), watch::error::RecvError>),
     Ping,
     Message(Box<Result<ProtoMessage, Error>>),
+    Timer,
 }
 
 struct Desk<'a> {
@@ -67,6 +69,8 @@ struct Desk<'a> {
     voice: &'a mut VoiceMachine,
     debounce: &'a mut Debounce,
     dial_debounce: &'a mut Debounce,
+    press: &'a mut PressFilter,
+    keys: &'a mut KeySpacer,
 }
 
 /// Run until Ctrl-C or SIGTERM, then remove virtual audio devices.
@@ -175,53 +179,145 @@ async fn connect_once(
     }
     let mut call_on = options.audio;
     let mut voice = VoiceMachine::new(call_on, config.single_press);
-    let mut debounce = Debounce::new(config.debounce);
-    let mut dial_debounce = Debounce::new(config.dial_debounce);
+    let mut desk = Desk {
+        config,
+        dry_run: options.dry_run,
+        bridge,
+        call_on: &mut call_on,
+        notes,
+        catalog: &catalog,
+        voice: &mut voice,
+        debounce: &mut Debounce::new(config.debounce),
+        dial_debounce: &mut Debounce::new(config.dial_debounce),
+        press: &mut PressFilter::new(config.min_press, config.double_tap, config.latch_idle),
+        keys: &mut KeySpacer::new(MIN_KEY_GAP),
+    };
+    event_loop(conn, &mut desk, stop).await
+}
+
+async fn event_loop(
+    mut conn: ApiConnection,
+    desk: &mut Desk<'_>,
+    stop: &mut watch::Receiver<bool>,
+) -> Result<LoopControl, Error> {
     let mut ping = interval(PING_EVERY);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let _ = ping.tick().await;
     loop {
+        let deadline = [desk.press.deadline(), desk.keys.deadline()]
+            .into_iter()
+            .flatten()
+            .min();
         let wake = tokio::select! {
             changed = stop.changed() => Wake::Stop(changed),
             _ = ping.tick() => Wake::Ping,
             incoming = conn.recv() => Wake::Message(Box::new(incoming)),
+            () = sleep_until(deadline) => Wake::Timer,
         };
-        match wake {
-            Wake::Stop(changed) => {
-                if changed.is_err() || *stop.borrow() {
-                    finish_call(
-                        &mut conn,
-                        &catalog,
-                        &mut voice,
-                        bridge.as_ref(),
-                        options.dry_run,
-                    )
-                    .await;
-                    conn.close().await;
-                    return Ok(LoopControl::Stop);
-                }
+        if let Wake::Stop(changed) = wake {
+            if changed.is_err() || *stop.borrow() {
+                finish_call(
+                    &mut conn,
+                    desk.catalog,
+                    desk.voice,
+                    desk.bridge.as_ref(),
+                    desk.dry_run,
+                )
+                .await;
+                close_held_press(desk).await;
+                conn.close().await;
+                return Ok(LoopControl::Stop);
             }
-            Wake::Ping => conn.send(ping_request()).await?,
-            Wake::Message(message) => match *message {
-                Err(Error::Disconnected) => return Ok(LoopControl::Again),
-                Err(error) => return Err(error),
-                Ok(message) => {
-                    let mut desk = Desk {
-                        config,
-                        dry_run: options.dry_run,
-                        bridge,
-                        call_on: &mut call_on,
-                        notes,
-                        catalog: &catalog,
-                        voice: &mut voice,
-                        debounce: &mut debounce,
-                        dial_debounce: &mut dial_debounce,
-                    };
-                    if dispatch(&mut conn, &mut desk, message).await? {
-                        return Ok(LoopControl::Again);
-                    }
+            continue;
+        }
+        let outcome: Result<Option<LoopControl>, Error> = match wake {
+            // Handled above.
+            Wake::Stop(_) => Ok(None),
+            Wake::Ping => conn.send(ping_request()).await.map(|()| None),
+            Wake::Timer => {
+                let now = Instant::now();
+                if desk.press.on_idle_timeout(now) {
+                    tracing::info!("latch off (idle timeout)");
+                    queue_hotkey(desk);
                 }
+                if desk.press.on_timer(now) {
+                    tracing::info!("push-to-talk held, starting dictation");
+                    queue_hotkey(desk);
+                }
+                Ok(None)
+            }
+            Wake::Message(message) => match *message {
+                Err(Error::Disconnected) => Ok(Some(LoopControl::Again)),
+                Err(error) => Err(error),
+                Ok(message) => dispatch(&mut conn, desk, message)
+                    .await
+                    .map(|done| done.then_some(LoopControl::Again)),
             },
+        };
+        let flush = flush_keys(desk).await;
+        match outcome {
+            Err(error) => {
+                close_held_press(desk).await;
+                return Err(error);
+            }
+            Ok(Some(control)) => {
+                close_held_press(desk).await;
+                return Ok(control);
+            }
+            Ok(None) => flush?,
+        }
+    }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn queue_hotkey(desk: &mut Desk<'_>) {
+    desk.keys.push(desk.config.key_combo.clone());
+}
+
+/// Send one keystroke to the window.
+async fn send_key(desk: &mut Desk<'_>, combo: &str) -> Result<(), Error> {
+    notify(desk.notes, Note::Effect(Effect::Key(combo.to_owned())));
+    match hotkey::trigger(
+        &desk.config.window_name,
+        &desk.config.window_class,
+        combo,
+        desk.dry_run,
+    )
+    .await
+    {
+        Ok(summary) => tracing::info!("{summary}"),
+        Err(error) => tracing::warn!(%error, "window action failed"),
+    }
+    Ok(())
+}
+
+/// Send queued keystrokes whose minimum gap has elapsed.
+async fn flush_keys(desk: &mut Desk<'_>) -> Result<(), Error> {
+    while let Some(combo) = desk.keys.pop_ready(Instant::now()) {
+        send_key(desk, &combo).await?;
+    }
+    Ok(())
+}
+
+/// When the session ends while the button is held, send the closing hotkey.
+async fn close_held_press(desk: &mut Desk<'_>) {
+    if desk.press.on_disconnect() {
+        tracing::info!("device session ended while dictation was on, stopping dictation");
+        queue_hotkey(desk);
+    }
+    while !desk.keys.is_empty() {
+        let wait = desk.keys.wait(Instant::now());
+        if !wait.is_zero() {
+            sleep(wait).await;
+        }
+        if let Some(combo) = desk.keys.pop_ready(Instant::now()) {
+            let _ = send_key(desk, &combo).await;
         }
     }
 }
@@ -290,7 +386,7 @@ async fn on_button(conn: &mut ApiConnection, desk: &mut Desk<'_>, event: &EventR
     };
     let now = Instant::now();
     let allowed = match event.event_type.as_str() {
-        // Push-to-talk edges are never dropped: a lost edge would leave dictation out of sync.
+        // Push-to-talk edges are never debounced: the press filter decides.
         "press_start" | "press_end" => true,
         // One turn gesture sends once; further dial events inside the gap are ignored.
         "dial_turn" => desk.dial_debounce.allow("dial_turn", now),
@@ -301,6 +397,40 @@ async fn on_button(conn: &mut ApiConnection, desk: &mut Desk<'_>, event: &EventR
         return;
     }
     tracing::info!(event = %event.event_type, "button event");
+    let mut close_after_dial = false;
+    match event.event_type.as_str() {
+        "press_start" => {
+            desk.press.on_start(now);
+            return;
+        }
+        "dial_turn" => close_after_dial = desk.press.on_dial(),
+        "press_end" => {
+            let outcome = desk.press.on_end(now);
+            match outcome.latch {
+                Some(true) => tracing::info!("latch on"),
+                Some(false) if outcome.long_hold_exit => tracing::info!("latch off (long hold)"),
+                Some(false) => tracing::info!("latch off"),
+                None if outcome.keys == 0 => tracing::info!("short press ignored"),
+                None => {}
+            }
+            for _ in 0..outcome.keys {
+                queue_hotkey(desk);
+            }
+            return;
+        }
+        _ => {}
+    }
+    if close_after_dial {
+        // Long mode: close dictation first, then send after the delay.
+        tracing::info!("latch off (dial)");
+        queue_hotkey(desk);
+        let send = actions::effect_for(action, &desk.config.key_combo);
+        if let Effect::Key(combo) = send {
+            desk.keys
+                .push_after(combo, desk.config.long_mode_send_delay);
+        }
+        return;
+    }
     if let Err(error) = perform(conn, desk, action).await {
         tracing::warn!(%error, "desk action failed");
     }
@@ -366,35 +496,26 @@ async fn perform(
     action: crate::actions::DeskAction,
 ) -> Result<(), Error> {
     let effect = actions::effect_for(action, &desk.config.key_combo);
-    notify(desk.notes, Note::Effect(effect.clone()));
     match &effect {
-        Effect::None => Ok(()),
+        Effect::None => {
+            notify(desk.notes, Note::Effect(effect));
+            Ok(())
+        }
         Effect::Key(combo) => {
-            match hotkey::trigger(
-                &desk.config.window_name,
-                &desk.config.window_class,
-                combo,
-                desk.dry_run,
-            )
-            .await
-            {
-                Ok(summary) => {
-                    tracing::info!("{summary}");
-                    Ok(())
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "window action failed");
-                    Ok(())
-                }
-            }
+            desk.keys.push(combo.clone());
+            Ok(())
         }
         Effect::Volume(step) => {
+            notify(desk.notes, Note::Effect(effect.clone()));
             if let Err(error) = hotkey::change_volume(step, desk.dry_run).await {
                 tracing::warn!(%error, "volume action failed");
             }
             Ok(())
         }
-        Effect::ToggleCall => toggle_call(conn, desk).await,
+        Effect::ToggleCall => {
+            notify(desk.notes, Note::Effect(effect));
+            toggle_call(conn, desk).await
+        }
     }
 }
 

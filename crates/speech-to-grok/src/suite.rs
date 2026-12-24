@@ -339,3 +339,223 @@ async fn push_to_talk_edges_toggle_and_dial_turn_sends_once() {
     assert!(running.notes.try_recv().is_err());
     finish(running).await;
 }
+
+async fn no_note_within(running: &mut Running, wait: Duration) {
+    let note = timeout(wait, running.notes.recv()).await;
+    assert!(note.is_err(), "unexpected note: {note:?}");
+}
+
+#[tokio::test]
+async fn short_press_sends_nothing() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    running.mock.inject(button("press_start")).await;
+    sleep(Duration::from_millis(100)).await;
+    running.mock.inject(button("press_end")).await;
+    no_note_within(&mut running, Duration::from_millis(600)).await;
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn long_press_sends_start_and_end() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    running.mock.inject(button("press_start")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    sleep(Duration::from_millis(400)).await;
+    running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    no_note_within(&mut running, Duration::from_millis(400)).await;
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn double_click_with_102_ms_gap_latches() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    running.mock.inject(button("press_start")).await;
+    sleep(Duration::from_millis(80)).await;
+    running.mock.inject(button("press_end")).await;
+    sleep(Duration::from_millis(102)).await;
+    running.mock.inject(button("press_start")).await;
+    sleep(Duration::from_millis(80)).await;
+    running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    no_note_within(&mut running, Duration::from_millis(400)).await;
+    finish(running).await;
+}
+
+async fn tap(running: &Running) {
+    running.mock.inject(button("press_start")).await;
+    sleep(Duration::from_millis(80)).await;
+    running.mock.inject(button("press_end")).await;
+}
+
+#[tokio::test]
+async fn double_tap_latches_on_and_off_and_a_hold_while_latched_unlatches() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    tap(&running).await;
+    sleep(Duration::from_millis(250)).await;
+    tap(&running).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    // A double click in long mode closes it.
+    sleep(Duration::from_millis(300)).await;
+    tap(&running).await;
+    sleep(Duration::from_millis(250)).await;
+    tap(&running).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    no_note_within(&mut running, Duration::from_millis(500)).await;
+
+    // Latch again, then a long hold sends one closing hotkey on release.
+    sleep(Duration::from_millis(300)).await;
+    tap(&running).await;
+    sleep(Duration::from_millis(250)).await;
+    tap(&running).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    running.mock.inject(button("press_start")).await;
+    sleep(Duration::from_millis(600)).await;
+    running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    no_note_within(&mut running, Duration::from_millis(500)).await;
+    // The latch is off, so a hold is normal push-to-talk: start and end.
+    running.mock.inject(button("press_start")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    sleep(Duration::from_millis(400)).await;
+    running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    no_note_within(&mut running, Duration::from_millis(500)).await;
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn dial_in_long_mode_closes_it_then_sends() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    let send = Note::Effect(Effect::Key("Return".to_owned()));
+    tap(&running).await;
+    sleep(Duration::from_millis(250)).await;
+    tap(&running).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    sleep(Duration::from_millis(400)).await;
+    running.mock.inject(button("dial_turn")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    let closed_at = tokio::time::Instant::now();
+    assert_eq!(next_note(&mut running).await, send);
+    // Return follows the closing hotkey after STG_LONG_MODE_SEND_DELAY_MS (800).
+    assert!(closed_at.elapsed() >= Duration::from_millis(750));
+    no_note_within(&mut running, Duration::from_millis(500)).await;
+    // Long mode is off: the next hold is push-to-talk.
+    running.mock.inject(button("press_start")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    sleep(Duration::from_millis(400)).await;
+    running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    no_note_within(&mut running, Duration::from_millis(500)).await;
+    finish(running).await;
+}
+
+async fn open_with(extra: &[(&str, &str)]) -> Running {
+    let mock = MockDevice::bind(MockOptions {
+        encrypted: false,
+        psk: PSK.to_vec(),
+        drop_after_hello: false,
+    })
+    .await
+    .expect("mock");
+    let mut values = pairs(mock.addr(), None);
+    values.extend(
+        extra
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+    );
+    let config = Config::from_pairs(values).expect("config");
+    start(mock, config, false)
+}
+
+#[tokio::test]
+async fn latch_turns_off_after_idle() {
+    let mut running = open_with(&[("STG_LATCH_IDLE_MS", "1500")]).await;
+    let _ = wait_ready(&mut running).await;
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    tap(&running).await;
+    sleep(Duration::from_millis(250)).await;
+    tap(&running).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    // A single short tap 800 ms later postpones the idle timeout.
+    sleep(Duration::from_millis(800)).await;
+    tap(&running).await;
+    no_note_within(&mut running, Duration::from_millis(1000)).await;
+    // 1500 ms after that tap, the latch turns off with one closing hotkey.
+    assert_eq!(next_note(&mut running).await, hotkey);
+    no_note_within(&mut running, Duration::from_millis(500)).await;
+    // The latch is off: a hold is normal push-to-talk.
+    running.mock.inject(button("press_start")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    sleep(Duration::from_millis(400)).await;
+    running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn slow_double_tap_does_not_latch() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    // Two short presses 700 ms apart are not a double click.
+    running.mock.inject(button("press_start")).await;
+    sleep(Duration::from_millis(150)).await;
+    running.mock.inject(button("press_end")).await;
+    sleep(Duration::from_millis(700)).await;
+    running.mock.inject(button("press_start")).await;
+    sleep(Duration::from_millis(140)).await;
+    running.mock.inject(button("press_end")).await;
+    no_note_within(&mut running, Duration::from_millis(500)).await;
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn disconnect_while_latched_sends_the_closing_hotkey() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    tap(&running).await;
+    sleep(Duration::from_millis(250)).await;
+    tap(&running).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    running
+        .mock
+        .inject(ProtoMessage::DisconnectRequest(
+            esphome_native_api::proto::DisconnectRequest { reason: 0 },
+        ))
+        .await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    let _ = wait_ready(&mut running).await;
+    no_note_within(&mut running, Duration::from_millis(400)).await;
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn disconnect_while_held_sends_the_closing_hotkey() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    running.mock.inject(button("press_start")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    running
+        .mock
+        .inject(ProtoMessage::DisconnectRequest(
+            esphome_native_api::proto::DisconnectRequest { reason: 0 },
+        ))
+        .await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    // The release that never arrived must not close dictation a second time.
+    let _ = wait_ready(&mut running).await;
+    running.mock.inject(button("press_end")).await;
+    no_note_within(&mut running, Duration::from_millis(500)).await;
+    finish(running).await;
+}

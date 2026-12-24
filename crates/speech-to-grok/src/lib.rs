@@ -14,6 +14,7 @@ mod frame;
 mod hotkey;
 mod messages;
 mod noise;
+mod press;
 mod session;
 mod voice;
 
