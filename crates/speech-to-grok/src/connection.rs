@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use esphome_native_api::parser::ProtoMessage;
@@ -29,11 +29,20 @@ use crate::noise::{self, Transport};
 const SETUP_TIMEOUT: Duration = Duration::from_secs(8);
 const LEGACY_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// A device message with the time the reader task received it.
+#[derive(Debug)]
+pub struct Received {
+    /// When the reader task decoded the message.
+    pub at: Instant,
+    /// The message, or the reader error.
+    pub message: Result<ProtoMessage, Error>,
+}
+
 /// Live client session after hello.
 pub struct ApiConnection {
     outbound: mpsc::Sender<ProtoMessage>,
-    inbound: mpsc::Receiver<Result<ProtoMessage, Error>>,
-    early: VecDeque<ProtoMessage>,
+    inbound: mpsc::Receiver<Received>,
+    early: VecDeque<(Instant, ProtoMessage)>,
     writer: JoinHandle<()>,
     reader: JoinHandle<()>,
     /// Device name from the Noise hello, when encryption is used.
@@ -125,10 +134,35 @@ impl ApiConnection {
     ///
     /// Returns the reader error, or [`Error::Disconnected`] when the reader ends.
     pub async fn recv(&mut self) -> Result<ProtoMessage, Error> {
-        if let Some(message) = self.early.pop_front() {
-            return Ok(message);
+        self.recv_timed().await.message
+    }
+
+    /// Next application message with its reception time.
+    pub async fn recv_timed(&mut self) -> Received {
+        if let Some((at, message)) = self.early.pop_front() {
+            return Received {
+                at,
+                message: Ok(message),
+            };
         }
-        self.recv_fresh().await
+        match self.inbound.recv().await {
+            Some(item) => item,
+            None => Received {
+                at: Instant::now(),
+                message: Err(Error::Disconnected),
+            },
+        }
+    }
+
+    /// Next already received message with its reception time, if any.
+    pub fn try_recv_timed(&mut self) -> Option<Received> {
+        if let Some((at, message)) = self.early.pop_front() {
+            return Some(Received {
+                at,
+                message: Ok(message),
+            });
+        }
+        self.inbound.try_recv().ok()
     }
 
     /// Read until `deadline` for a message accepted by `pred`. Other messages are kept.
@@ -146,12 +180,12 @@ impl ApiConnection {
         F: FnMut(&ProtoMessage) -> bool,
     {
         let mut deferred = VecDeque::new();
-        while let Some(message) = self.early.pop_front() {
+        while let Some((_, message)) = self.early.pop_front() {
             if pred(&message) {
                 self.early.append(&mut deferred);
                 return Ok(message);
             }
-            deferred.push_back(message);
+            deferred.push_back((Instant::now(), message));
         }
         self.early.append(&mut deferred);
         let deadline = tokio::time::Instant::now() + limit;
@@ -167,13 +201,13 @@ impl ApiConnection {
             if pred(&message) {
                 return Ok(message);
             }
-            self.early.push_back(message);
+            self.early.push_back((Instant::now(), message));
         }
     }
 
     async fn recv_fresh(&mut self) -> Result<ProtoMessage, Error> {
         match self.inbound.recv().await {
-            Some(item) => item,
+            Some(item) => item.message,
             None => Err(Error::Disconnected),
         }
     }
@@ -212,7 +246,7 @@ impl ApiConnection {
                 break;
             }
             if !catalog.push(&message) {
-                deferred.push_back(message);
+                deferred.push_back((Instant::now(), message));
             }
         }
         self.early.append(&mut deferred);
@@ -224,7 +258,7 @@ impl ApiConnection {
         deadline: tokio::time::Instant,
         label: &'static str,
     ) -> Result<ProtoMessage, Error> {
-        if let Some(message) = self.early.pop_front() {
+        if let Some((_, message)) = self.early.pop_front() {
             return Ok(message);
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -282,7 +316,7 @@ impl ApiConnection {
             )),
             Ok(Ok(ProtoMessage::AuthenticationResponse(_))) => Ok(()),
             Ok(Ok(other)) => {
-                self.early.push_back(other);
+                self.early.push_back((Instant::now(), other));
                 Ok(())
             }
             Ok(Err(error)) => Err(error),
@@ -388,7 +422,7 @@ pub(crate) async fn write_message(
 
 pub(crate) async fn read_loop(
     mut read: ReadHalf<TcpStream>,
-    inbound: mpsc::Sender<Result<ProtoMessage, Error>>,
+    inbound: mpsc::Sender<Received>,
     outbound: mpsc::Sender<ProtoMessage>,
     encrypted: bool,
     mut decrypt: Option<CipherState<ChaCha20Poly1305>>,
@@ -398,17 +432,32 @@ pub(crate) async fn read_loop(
     loop {
         match next_frame(&mut read, &mut buf, &mut scratch, encrypted).await {
             Ok(None) => {
-                let _ = inbound.send(Err(Error::Disconnected)).await;
+                let _ = inbound
+                    .send(Received {
+                        at: Instant::now(),
+                        message: Err(Error::Disconnected),
+                    })
+                    .await;
                 break;
             }
             Err(error) => {
-                let _ = inbound.send(Err(error)).await;
+                let _ = inbound
+                    .send(Received {
+                        at: Instant::now(),
+                        message: Err(error),
+                    })
+                    .await;
                 break;
             }
             Ok(Some(body)) => match decode_body(&body, encrypted, decrypt.as_mut()) {
                 Ok(None) => {}
                 Err(error) => {
-                    let _ = inbound.send(Err(error)).await;
+                    let _ = inbound
+                        .send(Received {
+                            at: Instant::now(),
+                            message: Err(error),
+                        })
+                        .await;
                     break;
                 }
                 Ok(Some(message)) => {
@@ -417,12 +466,21 @@ pub(crate) async fn read_loop(
                             break;
                         }
                         if matches!(message, ProtoMessage::DisconnectRequest(_)) {
-                            let _ = inbound.send(Ok(message)).await;
+                            let _ = inbound
+                                .send(Received {
+                                    at: Instant::now(),
+                                    message: Ok(message),
+                                })
+                                .await;
                             break;
                         }
                         continue;
                     }
-                    if inbound.send(Ok(message)).await.is_err() {
+                    let received = Received {
+                        at: Instant::now(),
+                        message: Ok(message),
+                    };
+                    if inbound.send(received).await.is_err() {
                         break;
                     }
                 }

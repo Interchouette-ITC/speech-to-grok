@@ -318,7 +318,7 @@ async fn pump(link: PumpLink) {
             }
             incoming = inbound.recv() => {
                 let Some(item) = incoming else { break };
-                let Ok(message) = item else { break };
+                let Ok(message) = item.message else { break };
                 if !answer(&outbound, &seen, message, drop_after_hello).await {
                     break;
                 }

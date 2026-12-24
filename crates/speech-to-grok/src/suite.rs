@@ -62,6 +62,7 @@ fn start(mock: MockDevice, config: Config, audio: bool) -> Running {
             SessionOptions {
                 dry_run: true,
                 audio,
+                key_send_delay: Duration::ZERO,
             },
             stop_rx,
             Some(notes_tx),
@@ -521,6 +522,114 @@ async fn dial_in_long_mode_closes_it_then_sends() {
     running.mock.inject(button("press_end")).await;
     assert_eq!(next_note(&mut running).await, hotkey);
     no_note_within(&mut running, Duration::from_millis(500)).await;
+    finish(running).await;
+}
+
+/// Start a session whose keystroke sends each take `key_send_delay` extra.
+async fn open_slow_keys(key_send_delay: Duration) -> Running {
+    let mock = MockDevice::bind(MockOptions {
+        encrypted: false,
+        psk: PSK.to_vec(),
+        drop_after_hello: false,
+    })
+    .await
+    .expect("mock");
+    let config = Config::from_pairs(pairs(mock.addr(), None)).expect("config");
+    let (notes_tx, notes) = mpsc::channel(32);
+    let (stop, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        run_session(
+            &config,
+            SessionOptions {
+                dry_run: true,
+                audio: false,
+                key_send_delay,
+            },
+            stop_rx,
+            Some(notes_tx),
+        )
+        .await
+    });
+    Running {
+        mock,
+        stop,
+        notes,
+        task,
+    }
+}
+
+async fn drain_notes(running: &mut Running, wait: Duration) -> Vec<Note> {
+    let mut notes = Vec::new();
+    let end = tokio::time::Instant::now() + wait;
+    while let Ok(Some(note)) = timeout(
+        end.saturating_duration_since(tokio::time::Instant::now()),
+        running.notes.recv(),
+    )
+    .await
+    {
+        notes.push(note);
+    }
+    notes
+}
+
+#[tokio::test]
+async fn short_click_while_keys_are_sent_is_not_a_false_double_click() {
+    // Each keystroke send takes 700 ms, longer than the double click window.
+    let mut running = open_slow_keys(Duration::from_millis(700)).await;
+    let _ = wait_ready(&mut running).await;
+    let like = Note::Effect(Effect::Key("👍 ok".to_owned()));
+    let send = Note::Effect(Effect::Key("Return".to_owned()));
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    // First single click: its like and Return are sent slowly.
+    tap(&running).await;
+    sleep(Duration::from_millis(650)).await;
+    // Second single click while the like is being typed.
+    tap(&running).await;
+    sleep(Duration::from_millis(800)).await;
+    // Third single click right after the sends finish: more than 500 ms after the
+    // second release, so it is not a double click.
+    tap(&running).await;
+    let notes = drain_notes(&mut running, Duration::from_millis(6000)).await;
+    assert!(!notes.contains(&hotkey), "false double click: {notes:?}");
+    assert_eq!(
+        notes.iter().filter(|note| **note == like).count(),
+        3,
+        "{notes:?}"
+    );
+    assert_eq!(
+        notes.iter().filter(|note| **note == send).count(),
+        3,
+        "{notes:?}"
+    );
+    finish(running).await;
+}
+
+#[tokio::test]
+async fn short_click_while_keys_are_sent_is_not_a_false_long_hold() {
+    let mut running = open_slow_keys(Duration::from_millis(700)).await;
+    let _ = wait_ready(&mut running).await;
+    let like = Note::Effect(Effect::Key("👍 ok".to_owned()));
+    let send = Note::Effect(Effect::Key("Return".to_owned()));
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    // Enter long mode with a double click.
+    tap(&running).await;
+    sleep(Duration::from_millis(250)).await;
+    tap(&running).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    // A short click in long mode while that ctrl+d is being sent stays a short click.
+    sleep(Duration::from_millis(100)).await;
+    tap(&running).await;
+    let notes = drain_notes(&mut running, Duration::from_millis(2000)).await;
+    assert!(notes.is_empty(), "short click changed long mode: {notes:?}");
+    // Long mode is still on: the dial closes it and sends.
+    running.mock.inject(button("dial_turn")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    assert_eq!(next_note(&mut running).await, send);
+    // Outside long mode, a single click is a like again.
+    sleep(Duration::from_millis(300)).await;
+    tap(&running).await;
+    assert_eq!(next_note(&mut running).await, like);
+    assert_eq!(next_note(&mut running).await, send);
     finish(running).await;
 }
 

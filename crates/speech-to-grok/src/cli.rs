@@ -128,5 +128,13 @@ async fn hotkey_cmd(config: &Config, dry_run: bool) -> Result<(), Error> {
 }
 
 async fn run_cmd(config: &Config, dry_run: bool, audio: bool) -> Result<(), Error> {
-    session::serve(config, SessionOptions { dry_run, audio }).await
+    session::serve(
+        config,
+        SessionOptions {
+            dry_run,
+            audio,
+            key_send_delay: std::time::Duration::ZERO,
+        },
+    )
+    .await
 }

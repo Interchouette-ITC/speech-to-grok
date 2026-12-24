@@ -1,5 +1,6 @@
 //! Reconnecting device session.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -7,13 +8,14 @@ use esphome_native_api::parser::ProtoMessage;
 use esphome_native_api::proto::{
     EventResponse, MediaPlayerCommand, VoiceAssistantAudio, VoiceAssistantRequest,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use crate::actions::{self, Effect};
 use crate::audio::AudioBridge;
 use crate::config::Config;
-use crate::connection::ApiConnection;
+use crate::connection::{ApiConnection, Received};
 use crate::debounce::Debounce;
 use crate::entities::{self, Catalog};
 use crate::error::Error;
@@ -32,6 +34,8 @@ pub struct SessionOptions {
     pub dry_run: bool,
     /// Forward microphone audio. Dry-run does not open `PipeWire`.
     pub audio: bool,
+    /// Extra time each keystroke send takes, to simulate a slow send in tests.
+    pub key_send_delay: Duration,
 }
 
 /// Observation emitted for tests and dry-run tracing.
@@ -55,7 +59,7 @@ enum LoopControl {
 enum Wake {
     Stop(Result<(), watch::error::RecvError>),
     Ping,
-    Message(Box<Result<ProtoMessage, Error>>),
+    Message(Box<Received>),
     Timer,
 }
 
@@ -70,7 +74,93 @@ struct Desk<'a> {
     debounce: &'a mut Debounce,
     dial_debounce: &'a mut Debounce,
     press: &'a mut PressFilter,
-    keys: &'a mut KeySpacer,
+    keys: &'a mut KeyQueue,
+}
+
+/// A keystroke with the minimum gap to keep after the previous one, if not the default.
+type QueuedStroke = (KeyStroke, Option<Duration>);
+
+enum KeyCommand {
+    Stroke(QueuedStroke),
+    /// Reply once every keystroke queued before this command was sent.
+    Drain(oneshot::Sender<()>),
+}
+
+/// Keystrokes waiting to be sent by the key task.
+struct KeyQueue {
+    tx: mpsc::UnboundedSender<KeyCommand>,
+}
+
+impl KeyQueue {
+    fn push(&mut self, stroke: KeyStroke) {
+        self.send(KeyCommand::Stroke((stroke, None)));
+    }
+
+    fn push_after(&mut self, stroke: KeyStroke, gap: Duration) {
+        self.send(KeyCommand::Stroke((stroke, Some(gap))));
+    }
+
+    fn send(&mut self, command: KeyCommand) {
+        if self.tx.send(command).is_err() {
+            tracing::warn!("key task stopped, keystroke dropped");
+        }
+    }
+
+    /// Wait until every queued keystroke was sent.
+    async fn drain(&mut self) {
+        let (done, wait) = oneshot::channel();
+        self.send(KeyCommand::Drain(done));
+        let _ = wait.await;
+    }
+}
+
+/// What the key task needs to send keystrokes to the window.
+struct KeyTarget {
+    window_name: String,
+    window_class: String,
+    dry_run: bool,
+    notes: Option<mpsc::Sender<Note>>,
+    delay: Duration,
+}
+
+/// Send queued keystrokes in order, keeping the minimum gaps, until the queue is closed
+/// and drained.
+async fn key_task(mut rx: mpsc::UnboundedReceiver<KeyCommand>, target: KeyTarget) {
+    let mut spacer = KeySpacer::new(MIN_KEY_GAP);
+    let mut drains: VecDeque<oneshot::Sender<()>> = VecDeque::new();
+    let mut open = true;
+    loop {
+        while let Some(stroke) = spacer.pop_ready(Instant::now()) {
+            if !target.delay.is_zero() {
+                sleep(target.delay).await;
+            }
+            let _ = send_key(&target, &stroke).await;
+        }
+        if spacer.is_empty() {
+            while let Some(done) = drains.pop_front() {
+                let _ = done.send(());
+            }
+            if !open {
+                return;
+            }
+        }
+        let deadline = spacer.deadline();
+        let command = if open {
+            tokio::select! {
+                command = rx.recv() => command,
+                () = sleep_until(deadline) => continue,
+            }
+        } else {
+            sleep_until(deadline).await;
+            continue;
+        };
+        match command {
+            Some(KeyCommand::Stroke((stroke, None))) => spacer.push(stroke),
+            Some(KeyCommand::Stroke((stroke, Some(gap)))) => spacer.push_after(stroke, gap),
+            Some(KeyCommand::Drain(done)) => drains.push_back(done),
+            None => open = false,
+        }
+    }
 }
 
 /// Run until Ctrl-C or SIGTERM, then remove virtual audio devices.
@@ -179,6 +269,18 @@ async fn connect_once(
     }
     let mut call_on = options.audio;
     let mut voice = VoiceMachine::new(call_on, config.single_press);
+    let (key_tx, key_rx) = mpsc::unbounded_channel();
+    let key_handle: JoinHandle<()> = tokio::spawn(key_task(
+        key_rx,
+        KeyTarget {
+            window_name: config.window_name.clone(),
+            window_class: config.window_class.clone(),
+            dry_run: options.dry_run,
+            notes: notes.cloned(),
+            delay: options.key_send_delay,
+        },
+    ));
+    let mut keys = KeyQueue { tx: key_tx };
     let mut desk = Desk {
         config,
         dry_run: options.dry_run,
@@ -190,9 +292,13 @@ async fn connect_once(
         debounce: &mut Debounce::new(config.debounce),
         dial_debounce: &mut Debounce::new(config.dial_debounce),
         press: &mut PressFilter::new(config.min_press, config.double_tap, config.latch_idle),
-        keys: &mut KeySpacer::new(MIN_KEY_GAP),
+        keys: &mut keys,
     };
-    event_loop(conn, &mut desk, stop).await
+    let result = event_loop(conn, &mut desk, stop).await;
+    let _ = desk;
+    drop(keys);
+    let _ = key_handle.await;
+    result
 }
 
 async fn event_loop(
@@ -203,77 +309,99 @@ async fn event_loop(
     let mut ping = interval(PING_EVERY);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let _ = ping.tick().await;
+    // Messages received but not yet handled, in reception order.
+    let mut pending: VecDeque<Received> = VecDeque::new();
     loop {
-        let deadline = [desk.press.deadline(), desk.keys.deadline()]
-            .into_iter()
-            .flatten()
-            .min();
-        let wake = tokio::select! {
-            changed = stop.changed() => Wake::Stop(changed),
-            _ = ping.tick() => Wake::Ping,
-            incoming = conn.recv() => Wake::Message(Box::new(incoming)),
-            () = sleep_until(deadline) => Wake::Timer,
-        };
-        if let Wake::Stop(changed) = wake {
-            if changed.is_err() || *stop.borrow() {
-                finish_call(
-                    &mut conn,
-                    desk.catalog,
-                    desk.voice,
-                    desk.bridge.as_ref(),
-                    desk.dry_run,
-                )
-                .await;
-                close_held_press(desk).await;
-                conn.close().await;
-                return Ok(LoopControl::Stop);
+        while let Some(received) = conn.try_recv_timed() {
+            pending.push_back(received);
+        }
+        // Handle received messages and due timers in time order. A timer that was due
+        // before the next message arrived is handled first, even if both are late.
+        if let Some(front) = pending.front() {
+            let timer_first = desk
+                .press
+                .deadline()
+                .is_some_and(|deadline| deadline < front.at);
+            if !timer_first {
+                let Some(received) = pending.pop_front() else {
+                    continue;
+                };
+                let outcome = match received.message {
+                    Err(Error::Disconnected) => Ok(Some(LoopControl::Again)),
+                    Err(error) => Err(error),
+                    Ok(message) => dispatch(&mut conn, desk, message, received.at)
+                        .await
+                        .map(|done| done.then_some(LoopControl::Again)),
+                };
+                match outcome {
+                    Err(error) => {
+                        close_held_press(desk).await;
+                        return Err(error);
+                    }
+                    Ok(Some(control)) => {
+                        close_held_press(desk).await;
+                        return Ok(control);
+                    }
+                    Ok(None) => {}
+                }
+                continue;
+            }
+        }
+        let now = Instant::now();
+        if desk
+            .press
+            .deadline()
+            .is_some_and(|deadline| deadline <= now)
+        {
+            if desk.press.on_idle_timeout(now) {
+                tracing::info!("latch off (idle timeout)");
+                queue_hotkey(desk);
+            }
+            if desk.press.on_timer(now) {
+                tracing::info!("push-to-talk held, starting dictation");
+                queue_hotkey(desk);
+            }
+            if desk.press.on_like_timeout(now) {
+                if desk.config.like_text.is_empty() {
+                    tracing::info!("single short tap, like disabled");
+                } else {
+                    tracing::info!("single short tap, sending like");
+                    queue_like(desk);
+                }
             }
             continue;
         }
-        // A due like is queued before any later event is handled, so it keeps its order.
-        if desk.press.on_like_timeout(Instant::now()) {
-            if desk.config.like_text.is_empty() {
-                tracing::info!("single short tap, like disabled");
-            } else {
-                tracing::info!("single short tap, sending like");
-                queue_like(desk);
-            }
-        }
-        let outcome: Result<Option<LoopControl>, Error> = match wake {
-            // Handled above.
-            Wake::Stop(_) => Ok(None),
-            Wake::Ping => conn.send(ping_request()).await.map(|()| None),
-            Wake::Timer => {
-                let now = Instant::now();
-                if desk.press.on_idle_timeout(now) {
-                    tracing::info!("latch off (idle timeout)");
-                    queue_hotkey(desk);
-                }
-                if desk.press.on_timer(now) {
-                    tracing::info!("push-to-talk held, starting dictation");
-                    queue_hotkey(desk);
-                }
-                Ok(None)
-            }
-            Wake::Message(message) => match *message {
-                Err(Error::Disconnected) => Ok(Some(LoopControl::Again)),
-                Err(error) => Err(error),
-                Ok(message) => dispatch(&mut conn, desk, message)
-                    .await
-                    .map(|done| done.then_some(LoopControl::Again)),
-            },
+        let deadline = desk.press.deadline();
+        let wake = tokio::select! {
+            changed = stop.changed() => Wake::Stop(changed),
+            _ = ping.tick() => Wake::Ping,
+            incoming = conn.recv_timed(), if pending.is_empty() => Wake::Message(Box::new(incoming)),
+            () = sleep_until(deadline) => Wake::Timer,
         };
-        let flush = flush_keys(desk).await;
-        match outcome {
-            Err(error) => {
-                close_held_press(desk).await;
-                return Err(error);
+        match wake {
+            Wake::Stop(changed) => {
+                if changed.is_err() || *stop.borrow() {
+                    finish_call(
+                        &mut conn,
+                        desk.catalog,
+                        desk.voice,
+                        desk.bridge.as_ref(),
+                        desk.dry_run,
+                    )
+                    .await;
+                    close_held_press(desk).await;
+                    conn.close().await;
+                    return Ok(LoopControl::Stop);
+                }
             }
-            Ok(Some(control)) => {
-                close_held_press(desk).await;
-                return Ok(control);
+            Wake::Ping => {
+                if let Err(error) = conn.send(ping_request()).await {
+                    close_held_press(desk).await;
+                    return Err(error);
+                }
             }
-            Ok(None) => flush?,
+            Wake::Message(received) => pending.push_back(*received),
+            Wake::Timer => {}
         }
     }
 }
@@ -298,41 +426,36 @@ fn queue_like(desk: &mut Desk<'_>) {
 }
 
 /// Send one keystroke or typed text to the window.
-async fn send_key(desk: &mut Desk<'_>, stroke: &KeyStroke) -> Result<(), Error> {
+async fn send_key(target: &KeyTarget, stroke: &KeyStroke) -> Result<(), Error> {
     let (text, result) = match stroke {
         KeyStroke::Chord(combo) => (
             combo,
             hotkey::trigger(
-                &desk.config.window_name,
-                &desk.config.window_class,
+                &target.window_name,
+                &target.window_class,
                 combo,
-                desk.dry_run,
+                target.dry_run,
             )
             .await,
         ),
         KeyStroke::Text(text) => (
             text,
             hotkey::type_text(
-                &desk.config.window_name,
-                &desk.config.window_class,
+                &target.window_name,
+                &target.window_class,
                 text,
-                desk.dry_run,
+                target.dry_run,
             )
             .await,
         ),
     };
-    notify(desk.notes, Note::Effect(Effect::Key(text.clone())));
+    notify(
+        target.notes.as_ref(),
+        Note::Effect(Effect::Key(text.clone())),
+    );
     match result {
         Ok(summary) => tracing::info!("{summary}"),
         Err(error) => tracing::warn!(%error, "window action failed"),
-    }
-    Ok(())
-}
-
-/// Send queued keystrokes whose minimum gap has elapsed.
-async fn flush_keys(desk: &mut Desk<'_>) -> Result<(), Error> {
-    while let Some(stroke) = desk.keys.pop_ready(Instant::now()) {
-        send_key(desk, &stroke).await?;
     }
     Ok(())
 }
@@ -343,15 +466,7 @@ async fn close_held_press(desk: &mut Desk<'_>) {
         tracing::info!("device session ended while dictation was on, stopping dictation");
         queue_hotkey(desk);
     }
-    while !desk.keys.is_empty() {
-        let wait = desk.keys.wait(Instant::now());
-        if !wait.is_zero() {
-            sleep(wait).await;
-        }
-        if let Some(stroke) = desk.keys.pop_ready(Instant::now()) {
-            let _ = send_key(desk, &stroke).await;
-        }
-    }
+    desk.keys.drain().await;
 }
 
 async fn finish_call(
@@ -371,11 +486,12 @@ async fn dispatch(
     conn: &mut ApiConnection,
     desk: &mut Desk<'_>,
     message: ProtoMessage,
+    at: Instant,
 ) -> Result<bool, Error> {
     match message {
         ProtoMessage::DisconnectRequest(_) => Ok(true),
         ProtoMessage::EventResponse(event) => {
-            on_button(conn, desk, &event).await;
+            on_button(conn, desk, &event, at).await;
             Ok(false)
         }
         ProtoMessage::VoiceAssistantRequest(request) => {
@@ -405,7 +521,12 @@ async fn dispatch(
     }
 }
 
-async fn on_button(conn: &mut ApiConnection, desk: &mut Desk<'_>, event: &EventResponse) {
+async fn on_button(
+    conn: &mut ApiConnection,
+    desk: &mut Desk<'_>,
+    event: &EventResponse,
+    now: Instant,
+) {
     let Some(action) = actions::action_for_button(
         &event.event_type,
         desk.config.single_press,
@@ -416,7 +537,6 @@ async fn on_button(conn: &mut ApiConnection, desk: &mut Desk<'_>, event: &EventR
         tracing::debug!(event = %event.event_type, "unmapped button event");
         return;
     };
-    let now = Instant::now();
     let allowed = match event.event_type.as_str() {
         // Push-to-talk edges are never debounced: the press filter decides.
         "press_start" | "press_end" => true,
