@@ -82,6 +82,10 @@ pub fn action_for_button(
         "double_press" | "double_click" | "double" => Some(double),
         "triple_press" | "triple_click" | "triple" => Some(triple),
         "long_press" | "long_click" | "long" => Some(long),
+        // Desk push-to-talk edges always toggle dictation with the hotkey.
+        "press_start" | "press_end" => Some(DeskAction::Hotkey),
+        // Desk dial turn sends the dictated text.
+        "dial_turn" => Some(DeskAction::Return),
         _ => None,
     }
 }
@@ -113,6 +117,26 @@ mod tests {
         assert_eq!(
             effect_for(DeskAction::Hotkey, "ctrl+d"),
             Effect::Key("ctrl+d".to_owned())
+        );
+    }
+
+    #[test]
+    fn desk_push_to_talk_and_dial_events_are_fixed() {
+        let map = |event: &str| {
+            action_for_button(
+                event,
+                DeskAction::Ignore,
+                DeskAction::Call,
+                DeskAction::Call,
+                DeskAction::Escape,
+            )
+        };
+        assert_eq!(map("press_start"), Some(DeskAction::Hotkey));
+        assert_eq!(map("press_end"), Some(DeskAction::Hotkey));
+        assert_eq!(map("dial_turn"), Some(DeskAction::Return));
+        assert_eq!(
+            effect_for(DeskAction::Return, "ctrl+d"),
+            Effect::Key("Return".to_owned())
         );
     }
 }

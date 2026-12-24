@@ -8,7 +8,7 @@ Desk control for a Home Assistant Voice Preview Edition that runs stock firmware
 
 `info` connects, prints device info and the button, event, media player, number, select, switch, and sensor entities, then disconnects.
 
-`run` stays connected. A center-button press starts a voice-assistant pipeline on the device. With audio disabled, the program closes that pipeline at once and runs the single-press action. The button event entity reports `double_press`, `triple_press`, and `long_press`. The dial is logged and does not send key chords. The connection retries with backoff from 1 second up to 30 seconds. Ctrl-C and SIGTERM close the socket and remove virtual audio devices.
+`run` stays connected. A center-button press starts a voice-assistant pipeline on the device. With audio disabled, the program closes that pipeline at once and runs the single-press action. With the desk firmware, the button event entity reports `press_start` when the center button is pressed and `press_end` when it is released; both send the hotkey (`ctrl+d`), so holding the button works as push-to-talk. It reports `dial_turn` when the dial is turned in either direction, which sends `Return` once per turn gesture; further `dial_turn` events are ignored for `STG_DIAL_DEBOUNCE_MS` (default 1500). `double_press`, `triple_press`, and `long_press` are no longer emitted by the desk firmware and stay deferred. Other dial state changes are only logged. The connection retries with backoff from 1 second up to 30 seconds. Ctrl-C and SIGTERM close the socket and remove virtual audio devices.
 
 `call` is `run` with the audio bridge enabled.
 

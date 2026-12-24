@@ -314,3 +314,28 @@ async fn dial_is_logged_and_call_toggle_enables_audio() {
     );
     finish(running).await;
 }
+
+#[tokio::test]
+async fn push_to_talk_edges_toggle_and_dial_turn_sends_once() {
+    let mut running = open(false, false, false).await;
+    let _ = wait_ready(&mut running).await;
+    let hotkey = Note::Effect(Effect::Key("ctrl+d".to_owned()));
+    running.mock.inject(button("press_start")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    // A quick second press right after the release is not debounced away.
+    running.mock.inject(button("press_start")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    running.mock.inject(button("press_end")).await;
+    assert_eq!(next_note(&mut running).await, hotkey);
+    let send = Note::Effect(Effect::Key("Return".to_owned()));
+    running.mock.inject(button("dial_turn")).await;
+    assert_eq!(next_note(&mut running).await, send);
+    for _ in 0..3 {
+        running.mock.inject(button("dial_turn")).await;
+    }
+    sleep(Duration::from_millis(100)).await;
+    assert!(running.notes.try_recv().is_err());
+    finish(running).await;
+}

@@ -304,12 +304,20 @@ binary_sensor:
             switch.is_off: disable_buttons
           then:
             - script.execute: control_leds
+            # Desk push-to-talk: pressed.
+            - event.trigger:
+                id: button_press_event
+                event_type: "press_start"
     on_release:
       - if:
           condition:
             switch.is_off: disable_buttons
           then:
             - script.execute: control_leds
+            # Desk push-to-talk: released.
+            - event.trigger:
+                id: button_press_event
+                event_type: "press_end"
       # If a factory reset is requested, factory reset on release
       - if:
           condition:
@@ -367,12 +375,11 @@ binary_sensor:
                                                 - switch.is_off: master_mute_switch
                                                 - not: voice_assistant.is_running
                                             then:
+                                              # Desk mode: a single click is handled by press_start/press_end.
                                               - script.execute:
                                                   id: play_sound
                                                   priority: true
                                                   sound_file: "center_button_press_sound"
-                                              - delay: 300ms
-                                              - voice_assistant.start:
       # Double Click
       #  . Exposed as an event entity. To be used in automations inside Home Assistant
       - timing:
@@ -389,9 +396,7 @@ binary_sensor:
                     id: play_sound
                     priority: false
                     sound_file: "center_button_double_press_sound"
-                - event.trigger:
-                    id: button_press_event
-                    event_type: "double_press"
+                # Desk mode: double_press deferred, not exposed.
       # Triple Click
       #  . Exposed as an event entity. To be used in automations inside Home Assistant
       - timing:
@@ -410,9 +415,7 @@ binary_sensor:
                     id: play_sound
                     priority: false
                     sound_file: "center_button_triple_press_sound"
-                - event.trigger:
-                    id: button_press_event
-                    event_type: "triple_press"
+                # Desk mode: triple_press deferred, not exposed.
       # Long Press
       #  . Exposed as an event entity. To be used in automations inside Home Assistant
       - timing:
@@ -427,9 +430,7 @@ binary_sensor:
                     priority: false
                     sound_file: "center_button_long_press_sound"
                 - light.turn_off: voice_assistant_leds
-                - event.trigger:
-                    id: button_press_event
-                    event_type: "long_press"
+                # Desk mode: long_press deferred, not exposed.
       # Very important do not remove. Trust me :D
       - timing:
           # H ....
@@ -1006,52 +1007,10 @@ sensor:
     resolution: 2
     on_clockwise:
       - lambda: id(dial_touched) = true;
-      - if:
-          condition:
-            and:
-              - binary_sensor.is_off: center_button
-              - switch.is_off: disable_buttons
-          then:
-            - script.execute:
-                id: control_volume
-                increase_volume: true
-          else:
-            - if:
-                condition:
-                  media_player.is_playing:
-                    id: sendspin_group_media_player
-                then:
-                  - script.execute:
-                      id: control_group_volume
-                      increase_volume: true
-                else:
-                  - script.execute:
-                      id: control_hue
-                      increase_hue: true
+      - script.execute: desk_dial_turn
     on_anticlockwise:
       - lambda: id(dial_touched) = true;
-      - if:
-          condition:
-            and:
-              - binary_sensor.is_off: center_button
-              - switch.is_off: disable_buttons
-          then:
-            - script.execute:
-                id: control_volume
-                increase_volume: false
-          else:
-            - if:
-                condition:
-                  media_player.is_playing:
-                    id: sendspin_group_media_player
-                then:
-                  - script.execute:
-                      id: control_group_volume
-                      increase_volume: false
-                else:
-                  - script.execute:
-                      id: control_hue
-                      increase_hue: false
+      - script.execute: desk_dial_turn
 
 event:
   # Event entity exposed to the user to automate on complex center button presses.
@@ -1066,8 +1025,26 @@ event:
       - triple_press
       - long_press
       - easter_egg_press
+      - press_start
+      - press_end
+      - dial_turn
 
 script:
+  # Desk mode: the dial sends the dictated text instead of changing the volume.
+  - id: desk_dial_turn
+    mode: restart
+    then:
+      - event.trigger:
+          id: button_press_event
+          event_type: "dial_turn"
+      - script.execute: control_leds
+      - delay: 1s
+      - lambda: id(dial_touched) = false;
+      - sensor.rotary_encoder.set_value:
+          id: dial
+          value: 0
+      - script.execute: control_leds
+
   # Master script controlling the LEDs, based on different conditions : initialization in progress, wifi and api connected and voice assistant phase.
   # For the sake of simplicity and re-usability, the script calls child scripts defined below.
   # This script will be called every time one of these conditions is changing.

@@ -36,6 +36,8 @@ pub struct Config {
     pub triple_press: DeskAction,
     /// Button event `long_press`.
     pub long_press: DeskAction,
+    /// Quiet gap after a dial turn before another `dial_turn` may send.
+    pub dial_debounce: Duration,
     /// Open the audio bridge when the daemon starts.
     pub audio_enabled: bool,
     /// HTTP bind address for the speaker stream.
@@ -67,6 +69,7 @@ impl fmt::Debug for Config {
             .field("double_press", &self.double_press)
             .field("triple_press", &self.triple_press)
             .field("long_press", &self.long_press)
+            .field("dial_debounce_ms", &self.dial_debounce.as_millis())
             .field("audio_enabled", &self.audio_enabled)
             .field("audio_bind", &self.audio_bind)
             .field("audio_port", &self.audio_port)
@@ -112,6 +115,7 @@ impl Config {
         let mut double_press = DeskAction::Hotkey;
         let mut triple_press = DeskAction::Hotkey;
         let mut long_press = DeskAction::Hotkey;
+        let mut dial_debounce_ms = 1500_u64;
         let mut audio_enabled = false;
         let mut audio_bind = "0.0.0.0".to_owned();
         let mut audio_port = 8095_u16;
@@ -138,6 +142,9 @@ impl Config {
                 "STG_DOUBLE_PRESS_ACTION" => double_press = DeskAction::parse(value)?,
                 "STG_TRIPLE_PRESS_ACTION" => triple_press = DeskAction::parse(value)?,
                 "STG_LONG_PRESS_ACTION" => long_press = DeskAction::parse(value)?,
+                "STG_DIAL_DEBOUNCE_MS" => {
+                    dial_debounce_ms = parse_u64(value, "STG_DIAL_DEBOUNCE_MS")?;
+                }
                 "STG_AUDIO_ENABLED" => audio_enabled = parse_bool(value, "STG_AUDIO_ENABLED")?,
                 "STG_AUDIO_BIND" => value.clone_into(&mut audio_bind),
                 "STG_AUDIO_PORT" => audio_port = parse_u16(value, "STG_AUDIO_PORT")?,
@@ -170,6 +177,7 @@ impl Config {
             double_press,
             triple_press,
             long_press,
+            dial_debounce: Duration::from_millis(dial_debounce_ms),
             audio_enabled,
             audio_bind,
             audio_port,
@@ -312,6 +320,13 @@ mod tests {
         assert_eq!(config.window_name, "Grok Bot");
         assert_eq!(config.key_combo, "ctrl+d");
         assert!(!config.audio_enabled);
+        assert_eq!(config.dial_debounce, Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn dial_debounce_is_configurable() {
+        let config = Config::from_pairs([("STG_DIAL_DEBOUNCE_MS", "2000")]).expect("dial debounce");
+        assert_eq!(config.dial_debounce, Duration::from_millis(2000));
     }
 
     #[test]

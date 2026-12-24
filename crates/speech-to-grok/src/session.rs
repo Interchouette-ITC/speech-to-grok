@@ -66,6 +66,7 @@ struct Desk<'a> {
     catalog: &'a Catalog,
     voice: &'a mut VoiceMachine,
     debounce: &'a mut Debounce,
+    dial_debounce: &'a mut Debounce,
 }
 
 /// Run until Ctrl-C or SIGTERM, then remove virtual audio devices.
@@ -175,6 +176,7 @@ async fn connect_once(
     let mut call_on = options.audio;
     let mut voice = VoiceMachine::new(call_on, config.single_press);
     let mut debounce = Debounce::new(config.debounce);
+    let mut dial_debounce = Debounce::new(config.dial_debounce);
     let mut ping = interval(PING_EVERY);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let _ = ping.tick().await;
@@ -213,6 +215,7 @@ async fn connect_once(
                         catalog: &catalog,
                         voice: &mut voice,
                         debounce: &mut debounce,
+                        dial_debounce: &mut dial_debounce,
                     };
                     if dispatch(&mut conn, &mut desk, message).await? {
                         return Ok(LoopControl::Again);
@@ -285,10 +288,19 @@ async fn on_button(conn: &mut ApiConnection, desk: &mut Desk<'_>, event: &EventR
         tracing::debug!(event = %event.event_type, "unmapped button event");
         return;
     };
-    if !desk.debounce.allow(&event.event_type, Instant::now()) {
+    let now = Instant::now();
+    let allowed = match event.event_type.as_str() {
+        // Push-to-talk edges are never dropped: a lost edge would leave dictation out of sync.
+        "press_start" | "press_end" => true,
+        // One turn gesture sends once; further dial events inside the gap are ignored.
+        "dial_turn" => desk.dial_debounce.allow("dial_turn", now),
+        _ => desk.debounce.allow(&event.event_type, now),
+    };
+    if !allowed {
         tracing::debug!(event = %event.event_type, "debounced button event");
         return;
     }
+    tracing::info!(event = %event.event_type, "button event");
     if let Err(error) = perform(conn, desk, action).await {
         tracing::warn!(%error, "desk action failed");
     }
